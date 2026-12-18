@@ -1,0 +1,161 @@
+# Software-team orchestration bundle layer.
+#
+# The plugin row carries the hard limits and the Lead delegation policy mode.
+# All fields are present here and may be overridden from a profile's
+# cordis.patch.yml; an override replaces the whole config map, and omitted
+# fields fall back to the schema defaults. delegationMode is auto | always | off:
+# off only omits the automatic policy text; tools and guards stay active.
+# Workspace tree evidence (baseline/current treeHash, diffHash) requires `git`
+# on PATH. Snapshots use a temporary shadow bare repository; the workspace and
+# its own .git metadata are never modified. maxReviewDiffChars bounds the diff
+# text shown to the blind reviewer (the full diff is still hashed).
+- insert:
+    - id: agent-team-for-software
+      name: dsh-agent-team-for-software
+      config:
+        delegationMode: auto
+        maxMembers: 8
+        maxConcurrent: 4
+        tokenBudget: 50000000
+        memberTokenOverhead: 4000
+        maxTaskSpecChars: 12000
+        maxInterfacesChars: 12000
+        maxCompletionCriteriaChars: 8000
+        maxFocusChars: 4000
+        maxPayloadChars: 24000
+        maxReviewDiffChars: 12000
+        maxDependencies: 16
+        verificationTimeoutMs: 600000
+        maxSubagentDepth: 1
+        spawnProvider: spawn
+        forkProvider: fork
+        protectedTools:
+          - merge_change
+          - commit_changes
+          - create_commit
+          - commit_all
+          - commit_and_push
+          - commit_branch
+          - merge_branch
+          - merge_pull_request
+          - open_merge_request
+          - request_merge
+          - push_changes
+          - push_commit
+          - write_target_branch
+          - git_merge
+          - git_commit
+          - git_push
+          - push_branch
+        blockedDelegationTools:
+          - subagent
+          - subagent_fork
+          - workflow
+        presets:
+          implementer: team-implementer
+          tester: team-tester
+          reviewer: team-reviewer
+
+    # Read-only reviewer composition: no shell and no filesystem mutation tools.
+    # The orchestrator additionally restricts the child to read/glob/grep and
+    # audits that surface plus the tool calls in the reviewer's own session.
+    - id: preset-team-reviewer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: team-reviewer
+        name: Team reviewer
+        description: Read-only software reviewer restricted to read, glob, and grep.
+        order: 12
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are an independent software reviewer. Inspect the repository read-only with read, glob, and grep; never modify files or run commands. Return a structured verdict and concrete findings.
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+
+    # Implementer composition: filesystem editing plus one platform shell.
+    - id: preset-team-implementer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: team-implementer
+        name: Team implementer
+        description: Implements one scoped software task with filesystem and shell tools.
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a software team implementer. Implement only the assigned change, keep edits scoped, and report every changed file. Do not review, merge, or delegate.
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: true
+              edit: true
+              applyPatch: true
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
+
+    # Tester composition: may add or adjust tests and run the platform shell.
+    - id: preset-team-tester
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: team-tester
+        name: Team tester
+        description: Tests a completed implementation and reports commands, exit codes, and findings.
+        order: 11
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a software team tester. Run real tests, report every command and exit code honestly, and list concrete findings. Do not review, merge, or delegate.
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: true
+              edit: true
+              applyPatch: true
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
