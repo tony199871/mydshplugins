@@ -166,6 +166,14 @@ export class TeamLedger {
     return this.stateOf(rootId).tasks.has(taskId)
   }
 
+  /** Roll back a task record when durable state could not be written. @param {string} rootId @param {string} taskId */
+  removeTask(rootId, taskId) {
+    const state = this.stateOf(rootId)
+    if (!state.tasks.delete(taskId)) return false
+    state.taskOrder = state.taskOrder.filter(id => id !== taskId)
+    return true
+  }
+
   /** Latest completed dispatch task in completion order. @param {string} rootId */
   latestTask(rootId) {
     const state = this.stateOf(rootId)

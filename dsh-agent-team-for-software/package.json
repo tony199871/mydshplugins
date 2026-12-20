@@ -1,7 +1,7 @@
 {
   "name": "dsh-agent-team-for-software",
-  "version": "1.0.0",
-  "description": "Software-team orchestration for DeepSeek Harness: an automatic Lead delegation policy, code-defined role contracts, spawn-first context isolation, hard member/concurrency/token limits, workspace-tree-bound verification and blind read-only review, a monotonic merge evidence guard, and a floating live team monitor in the Session page.",
+  "version": "1.1.0",
+  "description": "Software-team orchestration for DeepSeek Harness: conditional Lead delegation, code-defined role contracts, spawn-first context isolation, hard member/concurrency/token/timeout limits, durable ledger and baseline recovery, workspace-tree-bound verification, blind read-only review, write scopes with snapshot-worktree isolation and disjoint parallel writers, changed-file audits, human merge approval, a monotonic merge evidence guard, and a floating live team monitor in the Session page.",
   "license": "MIT",
   "type": "module",
   "main": "./index.js",
@@ -21,11 +21,14 @@
     "index.d.ts",
     "client.js",
     "lib",
+    "scripts",
+    "docs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md",
     "README.zh.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
@@ -33,25 +36,25 @@
     "check": "node --check index.js && node --check client.js && node --test"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.2"
+    "dsh": "^0.3.0-rc.3"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.0",
     "@deepseek-ai/schemastery": "~3.20.0",
-    "@deepseek-ai/dsh-agent": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-agent-preset": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-agent-preset-registry": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-persona": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-session": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-subagent": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tool-bash": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tool-fs": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tool-fs-search": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tool-pwsh": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-working-directory": "0.3.0-rc.2"
+    "@deepseek-ai/dsh-agent": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-agent-preset": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-agent-preset-registry": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-persona": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-subagent": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-bash": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-fs": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-fs-search": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tool-pwsh": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.3",
+    "@deepseek-ai/dsh-working-directory": "0.3.0-rc.3"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-agent": { "optional": true },

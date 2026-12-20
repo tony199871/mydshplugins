@@ -1,6 +1,6 @@
 /** Monotonic guard decisions for member creation bypasses and child role tools. */
 
-import { DEFAULT_BLOCKED_DELEGATION_TOOLS, STRUCTURED_OUTPUT_TOOL } from './protocol.js'
+import { DEFAULT_BLOCKED_DELEGATION_TOOLS, MEMBER_COMMUNICATION_TOOLS, STRUCTURED_OUTPUT_TOOL } from './protocol.js'
 
 /**
  * Build a DSH-compatible guard denial. The `kind` field is retained because
@@ -40,7 +40,7 @@ export function blockedDelegationDecision(toolName, blockedTools = DEFAULT_BLOCK
  * @param {string} roleId
  */
 export function roleToolDecision(toolName, allowedTools, roleId) {
-  if (toolName === STRUCTURED_OUTPUT_TOOL || allowedTools.includes(toolName)) return undefined
+  if (toolName === STRUCTURED_OUTPUT_TOOL || MEMBER_COMMUNICATION_TOOLS.includes(toolName) || allowedTools.includes(toolName)) return undefined
   return guardDenial(
     `Tool "${toolName}" is outside the ${roleId} role contract. Allowed tools: ${allowedTools.join(', ')}${roleId === 'reviewer' ? ' (plus structured_output)' : ''}.`,
     'TEAM_ROLE_TOOL_DENIED',

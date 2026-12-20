@@ -939,9 +939,13 @@ export class RoleRegistry {
    * @param {Record<string, string>} request.inputs
    * @param {{ taskId: string, role: string, outcome: string, output: Record<string, any> }[]} request.dependencies
    * @param {'spawn'|'fork'} request.contextMode
+   * @param {string[]} [request.writeScopes] - effective workspace-relative write scopes for a dispatch member.
+   * @param {boolean} [request.allowShell] - false removes shell tools from this member's prompt and runtime boundary.
+   * @param {'shared'|'worktree'} [request.isolation] - worktree tells the member it is in an isolated snapshot worktree.
+   * @param {'any'|'all'} [request.reviewCoverage] - reviewer coverage requirement: any one or every existing changed file.
    * @param {Record<string, any>} [request.runtimeEvidence]
    */
-  buildPrompt({ role, taskId, inputs, dependencies, contextMode, runtimeEvidence }) {
+  buildPrompt({ role, taskId, inputs, dependencies, contextMode, writeScopes, allowShell, isolation, reviewCoverage, runtimeEvidence }) {
     const isReviewer = role.id === ROLE_IDS.reviewer
     const sections = []
     sections.push(`# Team role: ${role.title} (${role.id})`)
@@ -965,6 +969,32 @@ export class RoleRegistry {
       sections.push([
         '## Focus',
         inputs.focus,
+      ].join('\n\n'))
+    }
+    if (Array.isArray(writeScopes)) {
+      sections.push([
+        '## Write scopes',
+        'Your file writes are restricted to these workspace-relative patterns:',
+        writeScopes.length === 0 ? '- (none: do not modify any workspace file)' : writeScopes.map(scope => `- ${scope}`).join('\n'),
+        'write/edit/apply_patch are enforced by the runtime against these scopes. Shell commands are not path-scoped, but the task is accepted only when every actual changed file is inside scope; do not use shell to modify files outside scope. Report every changed file.',
+      ].join('\n\n'))
+    }
+    if (allowShell === false) {
+      sections.push([
+        '## Shell access',
+        'Shell tools (pwsh/bash) are disabled for this task. Do not run commands, tests, or scripts. Tests are run separately by the Team Lead with run_verification; use only the file tools allowed by your role and stay inside writeScopes.',
+      ].join('\n\n'))
+    }
+    if (isolation === 'worktree') {
+      sections.push([
+        '## Isolated worktree',
+        'You are working in an isolated git worktree snapshot of the workspace. Make changes only inside this worktree and stay inside writeScopes. When you finish, only changed files inside writeScopes are integrated into the main workspace by dispatch_task; out-of-scope changes reject the task and are discarded. Ignored/untracked dependency directories may not exist in this snapshot.',
+      ].join('\n\n'))
+    }
+    if (reviewCoverage === 'all') {
+      sections.push([
+        '## Review coverage',
+        'This Lead requires reviewCoverage="all": read every existing changed file listed in the runtime evidence with successful read calls before returning a verdict. Files that are only listed by glob/grep, deletions, or failed reads do not count; the review is rejected if any existing changed file remains unread.',
       ].join('\n\n'))
     }
     if (dependencies.length > 0) {

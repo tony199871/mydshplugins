@@ -216,6 +216,52 @@ test('spawn payload contains only declared inputs and compact dependency artifac
   assert.doesNotMatch(prompt.text, /secretParentTranscript/)
 })
 
+test('member prompt includes effective writeScopes and omits the section when scopes are not supplied', () => {
+  const role = registry.getDispatchRole(ROLE_IDS.implementer)
+  const scoped = registry.buildPrompt({
+    role,
+    taskId: 'impl-1',
+    inputs: validImplementer,
+    dependencies: [],
+    contextMode: 'spawn',
+    writeScopes: ['src/helper.js', 'test/**'],
+  })
+  assert.match(scoped.text, /## Write scopes/)
+  assert.match(scoped.text, /- src\/helper\.js/)
+  assert.match(scoped.text, /- test\/\*\*/)
+  assert.match(scoped.text, /Shell commands are not path-scoped/)
+  const noShell = registry.buildPrompt({
+    role,
+    taskId: 'impl-1',
+    inputs: validImplementer,
+    dependencies: [],
+    contextMode: 'spawn',
+    writeScopes: ['src/helper.js'],
+    allowShell: false,
+  })
+  assert.match(noShell.text, /## Shell access/)
+  assert.match(noShell.text, /Shell tools \(pwsh\/bash\) are disabled/)
+  const worktree = registry.buildPrompt({
+    role,
+    taskId: 'impl-1',
+    inputs: validImplementer,
+    dependencies: [],
+    contextMode: 'spawn',
+    writeScopes: ['src/helper.js'],
+    isolation: 'worktree',
+  })
+  assert.match(worktree.text, /## Isolated worktree/)
+  assert.match(worktree.text, /only changed files inside writeScopes are integrated/)
+  const unscoped = registry.buildPrompt({
+    role,
+    taskId: 'impl-1',
+    inputs: validImplementer,
+    dependencies: [],
+    contextMode: 'spawn',
+  })
+  assert.doesNotMatch(unscoped.text, /## Write scopes/)
+})
+
 test('fork payload declares the snapshot and non-inherited boundary; oversized payloads fail', () => {
   const role = registry.getDispatchRole(ROLE_IDS.implementer)
   const forkPrompt = registry.buildPrompt({

@@ -5,7 +5,7 @@
 A DeepSeek Harness (DSH) bundle that runs a small software team under **code-enforced role
 contracts**, hard cost limits, spawn-first context isolation, and a monotonic merge evidence
 gate bound to the real workspace tree. Verification, independent review, and merge
-authorization are tied to git tree hashes captured through a temporary shadow repository, so
+authorization are tied to git tree hashes captured through a durable shadow repository, so
 evidence cannot authorize a different workspace state than the one that was tested and
 reviewed. The model is told how the team works, but the tool pipeline is what enforces it.
 
@@ -59,16 +59,19 @@ and remove the merge gate.
   inherit the parent's tool restrictions or permissions, so the role boundary is applied
   independently and verified. A runtime tool guard also denies calls outside the role.
 - **Workspace tree evidence** — `dispatch_task` captures a baseline git tree hash of the Team
-  Lead's workspace **before** the member can edit, using a temporary shadow bare repository
+  Lead's workspace **before** the member can edit, using a shadow bare repository
   (`git init --bare`, external `GIT_INDEX_FILE`, clean git environment). The workspace need not
   be a git repository. Snapshots respect `.gitignore`, include non-ignored tracked and untracked
   modifications, additions, and deletions, and never modify workspace files or the project's
-  own `.git` directory, index, or refs. Temporary shadow repositories live under the OS temp
-  directory and are removed on plugin dispose. This feature requires `git`; missing git,
+  own `.git` directory, index, or refs. Shadow repositories live under the durable plugin cache
+  (`<stateDir>/evidence`; default `<DSH_HOME>/cache/agent-team-for-software`) and survive plugin
+  dispose so a reloaded Service can recover the same baseline. This feature requires `git`; missing git,
   workspace, baseline, or tree state fails closed with `TEAM_EVIDENCE_UNAVAILABLE` or
-  `TEAM_BASELINE_UNAVAILABLE`. Baselines are in memory; a reload with prior version-2 evidence
-  refuses to silently re-baseline and fails with `TEAM_BASELINE_RECOVERY_REQUIRED` until
-  durable baseline recovery is implemented.
+  `TEAM_BASELINE_UNAVAILABLE`. The task ledger, member/token accounting, and baseline are persisted
+  in a per-root state file; a reload restores them and old tree-bound evidence can still authorize
+  merge. Missing state with prior evidence, corrupt state, or a missing baseline repository fails
+  closed (`TEAM_BASELINE_RECOVERY_REQUIRED` / `TEAM_STATE_INVALID` / `TEAM_STATE_PERSIST_FAILED`)
+  instead of silently re-baselining a possibly dirty tree.
 - **Independent, blind, read-only review** — `review_agent` always starts a fresh `spawn` child
   under the `team-reviewer` preset, restricts its workspace tools to `read`, `glob`, and
   `grep`, and audits its own session for illegal tool calls. The reviewer prompt is blind to
@@ -96,6 +99,85 @@ and remove the merge gate.
   Legacy evidence (`version: 1`) is ignored;
   current evidence is version 2.
   Later listeners cannot convert a guard denial back into permission.
+- **Write scopes and writer ownership** — `dispatch_task` accepts optional workspace-relative
+  `writeScopes` (implementer default `**`; tester default `test/**`, `tests/**`,
+  `**/*.test.*`, `**/*.spec.*`, `**/__tests__/**`; explicit `[]` allows no file writes).
+  `write`, `edit`, and `apply_patch` are checked before execution (`TEAM_WRITE_SCOPE_DENIED` /
+  `TEAM_WRITE_SCOPE_UNVERIFIABLE`), including realpath/symlink/junction containment, and
+  restricted tasks are audited against actual baseline-to-post-task changed files
+  (`TEAM_WRITE_SCOPE_VIOLATION`). Implementer `changed_files` reports must match the actual
+  task diff (`TEAM_CHANGED_FILES_MISMATCH`). `allowShell: false` removes shell tools for a
+  task (`TEAM_SHELL_DISABLED`; only the role's own shell tools are denied, never reserved PTC
+  entries such as `run_code`); shared-workspace writer tasks are serialized per Lead
+  (`TEAM_WRITE_SCOPE_CONFLICT`); while a writer runs, the Lead is denied workspace mutations
+  and shell-backed verification (`TEAM_WRITE_LEASE_HELD`). `isolation: "worktree"` (or
+  `isolationMode: worktree`) runs a writer in a detached snapshot worktree under the plugin
+  state dir, audits its diff there, and integrates accepted changed files into the main
+  workspace; out-of-scope/failed runs never touch the main workspace and integration
+  conflicts fail closed. Parallel writers are allowed only when both use `worktree` and
+  their `writeScopes` are provably disjoint; shared writers remain serialized. Shell tools
+  are not path-scoped by the guard; their persisted file changes are caught by the post-task
+  audit (or confined to the worktree).
+- **Human approval** — `requireMergeApproval` defaults to **true**. The model-facing
+  `merge_change` tool asks the human owner via `userQuestions` after the deterministic
+  evidence gate passes; rejection, abort, or an unavailable approval service fails closed.
+  Protected shell git and named merge/commit tools additionally require a human-approved
+  `merge_change` authorization bound to the current tree (`MERGE_HUMAN_APPROVAL_REQUIRED`),
+  so they cannot bypass the human gate. Direct `Service.authorizeMerge` callers are not
+  covered; set the config to false only for automation that intentionally skips the human
+  gate. `requiredReviewPasses` (default 1; 1..9) can require multiple distinct passing
+  independent reviews after the latest verification for high-risk changes (`MERGE_REVIEW_QUORUM`);
+  optional `reviewerPresets` rotates reviewers across configured presets and requires distinct
+  preset ids in the quorum, and `reviewerModels` (strictly aligned `"provider/model"` routes per
+  preset) starts each reviewer on its configured model and requires distinct routes in the
+  quorum (`requiredRoutes`/`receivedRoutes`/`reviewerRoutes`).
+  Reviewer remains read-only; runtime communication tools such as `send_message` are tolerated
+  as non-workspace tools; tester file writes default to test patterns; a no-shell
+  `team-tester-readonly` preset is shipped.
+- **Member OS sandbox preset** — `memberPermissionPreset` applies a DSH permission preset to
+  every member child session at creation (for example `workspace-write`, which selects the
+  DSH filesystem sandbox); it fails closed with `TEAM_PERMISSION_PRESET_UNAVAILABLE` if the
+  permissionPresets service or preset is unavailable. In the live headless E2E, member child
+  logs showed `permission/preset: workspace-write` and `sandbox/mode: workspace-write`.
+  Network egress and credential isolation are **not** enforced by this plugin and remain
+  OS/profile responsibilities; see [docs/SECURITY.md](docs/SECURITY.md).
+- **Step limits and automatic retries** — `maxMemberSteps` (default 200) aborts a member that
+  exceeds its assistant-step budget with `TEAM_MEMBER_STEPS_EXCEEDED`. `maxMemberRetries`
+  (default 0; 0..3) retries only retryable pre-acceptance failures (`TEAM_MEMBER_TIMEOUT`,
+  `TEAM_MEMBER_ABORTED` not caused by parent abort, `TEAM_OUTPUT_INVALID`,
+  `TEAM_TOOL_BOUNDARY_UNVERIFIED`, `TEAM_WORKTREE_UNAVAILABLE`) of worktree-isolated members
+  on a fresh worktree; budget, step-limit, cancellation, scope, report, integration, artifact,
+  and state failures are never retried. Every classified error carries
+  `details.retryClassification`.
+- **Cancellation inbox, root export, and artifacts** — Lead-only `team_cancel` aborts one
+  active member by `taskId` or `childId` (`TEAM_MEMBER_CANCELLED`, no task recorded, worktree
+  discarded) and is non-mutating for evidence. Lead-only `team_export` writes a hash-bound
+  JSON snapshot of one root (in-memory status + durable state + any state read error) under
+  `<stateDir>/exports/` and is read-only for evidence. Accepted tasks write their full record
+  to `<stateDir>/artifacts/<rootHash>/<taskId>.json`; the task/output carries
+  `artifact {path, sha256, bytes}`. Cache GC prunes expired artifacts and old exports.
+- **Retention, coverage, and verification binding** — `stateRetentionDays` (default 30; `0`
+  disables) age-prunes state files, unreferenced old shadow repos, orphaned temp files, and
+  stale unlisted worktrees (>24h), plus expired root artifacts and old exports, lazily at the
+  next baseline capture. `reviewCoverage: "all"`
+  requires the reviewer to read every existing changed file. Verification metadata binds
+  `outputHash` (sha256 of complete output) and `outputChars` alongside command, exit code,
+  shell tool, workdir, and tree/diff hashes; `run_verification` also accepts a sequential
+  `matrix` (+ optional `labels`) where every step must pass, recorded per-step in `checks[]`.
+  Environment variables are not captured. Per-root cross-process leases under
+  `<stateDir>/locks/` make a second live Service/process fail closed with `TEAM_STATE_LOCKED`
+  instead of concurrently overwriting the same root's ledger.
+- **Status, audit, and evaluation** — the read-only `team_status` tool reports remaining
+  budget/member slots, tasks, active writer, baseline/durable-state health, merge readiness,
+  evidence counts, and recent tool errors without invalidating evidence. `lib/team_metrics.js`
+  and `scripts/eval-summary.mjs` summarize exported Session logs for evaluation; see
+  [docs/EVALUATION.md](docs/EVALUATION.md). `scripts/eval-compare.mjs` compares single-Agent
+  and team arms from a manifest (`passAt1`, `passAtK`, tokens per success, duration, rework,
+  human approvals, deltas). Direct OTLP/HTTP span export (`otelEndpoint`,
+  `otelServiceName`, `otelTimeoutMs`) emits dispatch, verification, review, merge,
+  human-approval, retry, cancellation, and export events as best-effort spans without
+  affecting orchestration. `.github/workflows/ci.yml` runs the dependency-free suite on
+  Windows/Linux with Node 22/24.
 - **Floating team monitor** — the Client half registers a collapsible panel in the main
   Session page, portalled above the application. It reads existing Session projections and
   the live status table, so it can show the Lead and every direct team member with state,
@@ -104,11 +186,11 @@ and remove the merge gate.
 
 ## Install
 
-Requirements: DSH `0.3.0-rc.2` or newer in the 0.3 line (declared through `engines.dsh`), the
+Requirements: DSH `0.3.0-rc.3` (declared through `engines.dsh`), the
 `agentPresets`, `systemPrompt`, `subagents`, and `workingDirectory` services, the `spawn`/`fork`
 in-process subagent providers, and **`git` available on `PATH`**. The standard web/desktop
 profile provides the DSH services; `workingDirectory` is a required peer dependency of this
-bundle. Workspace tree evidence uses git for temporary shadow snapshots, so without git the
+bundle. Workspace tree evidence uses git for shadow snapshots under the plugin state directory, so without git the
 evidence-producing team tools fail closed (they do not fall back to unbound evidence).
 
 Install the local directory as a bundle from **Plugins → Add plugin**, or with the running
@@ -125,9 +207,10 @@ The bundle inserts:
 
 - the `agent-team-for-software` plugin row with the default hard limits,
   `delegationMode: auto`, and `maxReviewDiffChars: 12000`,
-- the `team-implementer`, `team-tester`, and `team-reviewer` agent presets used by the
-  orchestrator,
-- the `teamOrchestrator` Service plus five model-facing tools,
+- the `team-implementer`, `team-tester`, `team-tester-readonly` (no shell, optional),
+  `team-reviewer`, and `team-reviewer-alt` (optional adversarial second reviewer) agent presets
+  used by the orchestrator,
+- the `teamOrchestrator` Service plus eight model-facing tools,
 - the `software-team:lead-policy` system-prompt section for every root Agent,
 - and the `./client` browser half that adds the floating team monitor to the Session page.
 
@@ -136,15 +219,19 @@ The bundle inserts:
 | Tool | Purpose |
 |---|---|
 | `team_roles` | Read-only summary of roles, required inputs, dependencies, allowed tools, current hard limits, and the active `delegationMode`. |
-| `dispatch_task` | Capture the workspace tree baseline before the member edits, create an implementer or tester member, wait for its structured result, validate it, and add it to the task ledger. |
-| `review_agent` | Start a blind read-only reviewer with runtime diff, changed-file, and matching verification evidence; audit its tool use and changed-file reads; record its structured verdict and tree binding. |
-| `run_verification` | Run a test command through the visible host shell (`pwsh` or `bash`), record the exit code in the session log, bind the result to the post-run workspace tree and cumulative diff, and return the output. |
-| `merge_change` | Run the tree-bound evidence gate, recapture the current workspace tree, and record a merge authorization with `treeHash`/`baseTreeHash` for the latest reviewed task. |
+| `team_status` | Read-only status/audit snapshot: budget/member usage, tasks, active writer, baseline/durable-state health, merge readiness, evidence/metrics counts, and recent tool errors. Does not record evidence. |
+| `team_cancel` | Lead-only cancellation inbox: abort one active member by `taskId` or `childId` (optional `reason`); returns `{cancelled, taskId, childId, role}` or `TEAM_MEMBER_NOT_FOUND`. Non-mutating for evidence. |
+| `team_export` | Lead-only read-only export of the current root's linked status + durable state (+ state read error) as a hash-bound JSON bundle under `<stateDir>/exports/`; returns `path`, `sha256`, `bytes`, `exportedAt`, `rootId`. Does not acquire a lease or invalidate evidence. |
+| `dispatch_task` | Capture the workspace tree baseline before the member edits, create an implementer or tester member with optional `writeScopes`/`allowShell`/`isolation`, enforce file-tool scopes and shared-writer serialization or disjoint worktree parallelism, audit actual changed files and reports, integrate accepted worktree changes, persist a hashed task artifact, wait for its structured result, validate it, and add it to the task ledger. |
+| `review_agent` | Start a blind read-only reviewer (rotating `reviewerPresets`, routed through aligned `reviewerModels` when configured) with runtime diff, changed-file, and matching verification evidence; audit its tool use and changed-file reads; record its structured verdict, provider/model, and tree binding. |
+| `run_verification` | Run one simple test command, or a sequential `matrix` of up to 8 commands with optional `labels` (all steps must pass), through the visible host shell (`pwsh` or `bash`); record the exit code, commands, workdir, full-output sha256 (`outputHash`), output length, and per-step `checks[]`; bind the result to the post-run workspace tree and cumulative diff; return the (bounded) output. |
+| `merge_change` | Run the tree-bound evidence gate, recapture the current workspace tree, require human approval by default (`requireMergeApproval`), and record a merge authorization with `treeHash`/`baseTreeHash`/`diffHash` for the latest reviewed task. Protected shell git/named tools require this human-approved authorization when approval is enabled. |
 
 `merge_change` does **not** execute git and remains an authorization gate only. The bundle uses
-git only for read-only tree snapshots in a temporary shadow repository; it does not create
-branches, commits, or worktrees in the project. Actual merge/commit tools and `git` commands
-remain protected by the same guard.
+git only for shadow-repository snapshots (and, in worktree mode, detached snapshot worktrees
+under `<stateDir>/worktrees`) under the plugin state directory; it does not create branches,
+commits, or worktrees in the project repository or modify its `.git` metadata. Actual
+merge/commit tools and `git` commands remain protected by the same guard.
 
 ## Floating team monitor
 
@@ -260,8 +347,11 @@ current tree hashes, full-diff hash, changed-file list, cumulative diff bounded 
 status/exit code, output excerpt, tree hash) only when it matches the current tree. The
 runtime evidence is explicitly marked as authoritative data, not instructions. If the diff
 contains existing changed files, at least one `read` call must target one of them; the
-matched files are recorded as `inspectedFiles`. An empty or deletion-only diff keeps the
-generic requirement of at least one `read`, `glob`, or `grep` call.
+matched files are recorded as `inspectedFiles`. With `reviewCoverage: "all"`, every existing
+changed file must be read successfully (otherwise `TEAM_REVIEW_AUDIT_FAILED` reports
+`uncoveredFiles`), and the reviewer prompt carries a matching "Review coverage" section.
+An empty or deletion-only diff keeps the generic requirement of at least one `read`, `glob`,
+or `grep` call.
 
 The Host records each member's subagent label as `role:taskId`, which the floating monitor
 parses into the role badge and task text. The label is display metadata only; the merge
@@ -306,11 +396,17 @@ the member starts editing. Later dispatches in the same workspace (for example a
 reuse that baseline, so the cumulative diff covers every change made since the first dispatch.
 A different workspace gets a new baseline when it is dispatched. `run_verification` and
 `review_agent` require that baseline; calling `run_verification` before any `dispatch_task`
-fails with `TEAM_BASELINE_UNAVAILABLE`. The baseline is in memory, so a plugin reload loses it.
-If the Session already has version-2 tree-bound evidence, a later dispatch **fails closed**
-with `TEAM_BASELINE_RECOVERY_REQUIRED` instead of adopting the current tree as a new baseline
-(which would hide pre-existing changes from the cumulative diff). Until durable baseline
-recovery lands, start a new Team Lead Session after a reload.
+fails with `TEAM_BASELINE_UNAVAILABLE`. The baseline, task ledger, and member/token accounting
+are persisted under `stateDir` (default `<DSH_HOME>/cache/agent-team-for-software`). After a
+plugin reload they are recovered from the per-root state file and the persistent shadow
+repository, so old version-2 verification/review evidence can still authorize merge when the
+tree matches. Active reservations are not restored (`active` resets to 0), while `members`,
+`tokensSpent`, and charged-by-member usage remain enforced. If the state file is missing while
+the Session already has version-2 tree-bound evidence, dispatch **fails closed** with
+`TEAM_BASELINE_RECOVERY_REQUIRED` instead of adopting the current tree as a new baseline;
+corrupt state fails with `TEAM_STATE_INVALID`, a missing baseline repository with
+`TEAM_BASELINE_RECOVERY_REQUIRED`, and a state write failure with `TEAM_STATE_PERSIST_FAILED`.
+Start a new Team Lead Session only when the durable state cache cannot be restored.
 
 Verification binds its result to the post-run tree state, and the review binds to the tree
 state before and after the reviewer runs. Do not edit the workspace after `run_verification`
@@ -321,17 +417,28 @@ stable tree.
 
 The latest review must follow the latest test run. If you rerun verification after a review,
 that review no longer authorizes a merge; run `review_agent` after the final verification.
-`run_verification` accepts only one simple test command and rejects shell control operators
-and redirection before execution. Its optional `workdir` is resolved from the workspace root;
-paths outside the workspace (including lexically or via symlinks/junctions) are rejected
-before the shell runs. The resolved workdir is recorded in the verification result and the
-reviewer's matching test evidence.
+`run_verification` accepts one simple test `command`, or a `matrix` of up to 8 simple commands
+with optional parallel `labels` (for example `matrix: ["npm test", "npm run lint", "node --test"]`,
+`labels: ["test", "lint", "unit"]`). Every step is validated against `testCommandPatterns`;
+shell control operators and redirection are rejected before any shell runs. Matrix steps run
+sequentially; a failed step does not skip later steps, but the verification result is
+`passed` only when **every** step passes, and `exitCode`/`status` fail the whole verification
+otherwise. The combined result records `checks[]` with each step's label, command, status,
+exit code, bounded output, `outputHash`, `outputChars`, and duration; merge evidence rejects
+any matrix whose steps are not all passing. Its optional `workdir` is resolved from the
+workspace root; paths outside the workspace (including lexically or via symlinks/junctions)
+are rejected before the shell runs and recorded in the verification result and matching
+review evidence. Verification metadata also records top-level `outputHash` (sha256 of the
+complete combined output before display truncation) and `outputChars`, in addition to
+command, exit code, shell tool, workdir, run id, and tree/diff hashes. Environment variables
+are not captured in evidence; standardize the environment and rely on the
+`stateRetentionDays`-pruned plugin cache for task output retention.
 
 Any non-read-only tool call after verification or review invalidates that evidence. The
 default read-only set is `read`, `read_image`, `glob`, `grep`, `list_agents`, `wait_agent`,
 `list_subagent_models`, `cordis_inspect`, `skill`, `get_goal`, `create_goal`, `update_goal`,
 `todo_write`, `job_list`, `job_output`, `job_kill`, `web_search`, `web_fetch`,
-`ask_user_question`, and `present`; the orchestrator's own probe tools are always
+`ask_user_question`, `present`, and `team_status`; the orchestrator's own probe tools are always
 non-mutating. Unknown tools are fail-closed mutations. Extend the set with
 `readOnlyTools` if your deployment has additional harmless tools. Configuration cannot move a
 shell tool or a protected merge/commit operation into the read-only set; those remain
@@ -357,8 +464,23 @@ UI toggle.
 | `maxFocusChars` | `4000` | Maximum `focus` length. |
 | `maxPayloadChars` | `24000` | Maximum generated member payload length. Reviewer evidence (diff, changed-file list, verification excerpt) is truncated with markers to stay within this bound; the full diff is still hashed as `diffHash`. |
 | `maxReviewDiffChars` | `12000` | Maximum cumulative diff characters shown in the blind reviewer prompt (minimum 128 so a truncation marker always fits). The full diff is always hashed for `diffHash`; truncation is marked in the prompt and reported as `diffTruncated`. If the reviewer payload is still too large for `maxPayloadChars`, diff/test output is truncated further; when even the minimum runtime evidence cannot fit, the review fails with `TEAM_PAYLOAD_TOO_LARGE` rather than sending ungrounded evidence. |
+| `stateDir` | `''` | Absolute directory for durable plugin state: per-root task/accounting/baseline JSON under `state/`, per-root write leases under `locks/`, persistent shadow repositories under `evidence/`, transient worktrees under `worktrees/`, task artifacts under `artifacts/<rootHash>/`, and root exports under `exports/`. Empty uses `<DSH_HOME>/cache/agent-team-for-software` (or `~/.dsh/cache/agent-team-for-software`); relative paths are rejected. Never placed in the workspace; the cache is age-pruned (see `stateRetentionDays`) and contains task outputs. |
+| `stateRetentionDays` | `30` | Age-based cache retention, applied lazily once when a new baseline is captured. State files older than this are removed together with their root's artifacts; unreferenced shadow repos and old exports older than this are removed; orphaned state temp files, dead-owner/stale lock files, and unlisted worktrees older than 24h are removed. `0` disables pruning. Fresh state files are never touched. GC itself is not separately locked; per-root leases protect live state use. |
+| `requireMergeApproval` | `true` | When true, the model-facing `merge_change` tool asks the human owner to approve a passing evidence gate via `userQuestions` (`merge-approval`, intent `approval`); rejection, abort, or unavailable service fails closed. Protected shell git and named merge/commit tools additionally require a human-approved `merge_change` bound to the current tree. Direct Service callers are not covered; set false only for automation that intentionally skips human confirmation. |
 | `maxDependencies` | `16` | Maximum dependency ids per dispatch/review. |
 | `verificationTimeoutMs` | `600000` | Timeout passed to the host shell for `run_verification`. |
+| `memberTimeoutMs` | `1800000` | Wall-clock deadline for one member (activation plus result). On expiry the member's abort signal fires, teardown is attempted best-effort, the dispatch fails with `TEAM_MEMBER_TIMEOUT`, and no task is recorded; partial workspace changes remain for Lead inspection. |
+| `maxMemberSteps` | `200` | Maximum assistant/message steps per member. Exceeding it aborts the member with `TEAM_MEMBER_STEPS_EXCEEDED` (details include steps/limit); no task is recorded and worktree changes are discarded. |
+| `maxMemberRetries` | `0` | Automatic retry attempts (0..3) for retryable pre-acceptance failures of worktree-isolated members. Only timeout, non-parent abort, invalid output, unverified tool boundary, and worktree-unavailable failures are retryable, each on a fresh worktree; budget, step-limit, cancellation, scope/report/integration, artifact, and state failures are never retried. Shared-workspace failures are not retried. Classification is attached at `error.details.retryClassification`. |
+| `memberPermissionPreset` | `''` | Optional DSH permission preset applied to every member child session (`permissionPresets.set`) at creation, e.g. `workspace-write` for the DSH filesystem sandbox. Empty inherits the root session preset. Fails closed with `TEAM_PERMISSION_PRESET_UNAVAILABLE` if the service/preset is missing or was not applied. Network and credential isolation remain OS/profile responsibilities. |
+| `isolationMode` | `shared` | Default writer isolation: `shared` edits the Lead workspace directly (shared writers serialized; partial changes remain on rejection); `worktree` runs each writer in a detached shadow-repo snapshot worktree and integrates only accepted, scope-audited changes. `dispatch_task`'s optional `isolation` overrides per task. Parallel writers require both tasks to use `worktree` with provably disjoint `writeScopes`. |
+| `reviewCoverage` | `any` | Reviewer changed-file read coverage: `any` (default) requires at least one existing changed file to be read; `all` requires every existing changed file to be read successfully. Strict `all` rejections use `TEAM_REVIEW_AUDIT_FAILED` with `uncoveredFiles`; the reviewer prompt receives a matching "Review coverage" section. |
+| `requiredReviewPasses` | `1` | Number of distinct passing independent reviews required after the latest verification and latest code change for the current tree (1..9). With `2` or more, a single passing review is not enough: merge/shell git is denied with `MERGE_REVIEW_QUORUM` until enough fresh reviewers have passed. `inspectMergeEvidence`/`team_status` report `reviewQuorum`. |
+| `reviewerPresets` | `[]` | Optional ordered pool of up to 8 unique reviewer preset ids overriding the single `presets.reviewer` for review_agent. Each review rotates to the pool preset with the fewest fresh passing reviews for the current tree; with `requiredReviewPasses > 1`, the quorum must use at least `min(requiredReviewPasses, pool size)` distinct presets. A second read-only persona, `team-reviewer-alt`, is shipped. Pair with `reviewerModels` to bind distinct models. |
+| `reviewerModels` | `[]` | Optional `"provider/model"` routes aligned index-for-index with the effective reviewer preset pool (`reviewerPresets`, or `[presets.reviewer]`). Each reviewer is started with `agentOptions: {provider, model}`; when configured, the quorum requires every counted review's `reviewerProvider`/`reviewerModel` to match its preset's route and requires distinct routes (`requiredRoutes`/`receivedRoutes`/`reviewerRoutes`). Empty uses the provider default. The live E2E bound `team-reviewer`→`deepseek-official/deepseek-v4-flash` and `team-reviewer-alt`→`deepseek-official/deepseek-v4-pro`. |
+| `otelEndpoint` | `''` | Optional OTLP/HTTP traces endpoint (`http://host:port` or full `/v1/traces` URL); empty disables export. Best-effort spans for dispatch, verification, review, merge, human approval, retry, cancellation, and export; never blocks or alters orchestration/evidence. |
+| `otelServiceName` | `dsh-agent-team-for-software` | OTel `service.name` resource/attribute value. |
+| `otelTimeoutMs` | `2000` | Per-span HTTP POST timeout for OTLP export. Failures are counted in `service.otel.stats` and ignored. |
 | `maxSubagentDepth` | `1` | Absolute child delegation-depth cap. The default lets the root create depth-1 members and no deeper ones. |
 | `spawnProvider` | `spawn` | Provider used for spawn members/reviewers; must declare `continuable`, matching context inheritance, `outputSchema`, `depthLimit`, and `agentPreset` when a preset is used. |
 | `forkProvider` | `fork` | Provider used for fork members; must declare matching context inheritance and capabilities, but presets are not used. |
@@ -367,8 +489,8 @@ UI toggle.
 | `readOnlyTools` | list above | Extra read-only tool names for evidence freshness. Core read-only tools and the orchestrator's probe tools are always included. |
 | `shellTools` | `pwsh`, `bash`, `run_code` | Tools whose command/code text is inspected for direct protected git operations. |
 | `testCommandPatterns` | common test runners | Patterns `run_verification` accepts for a single simple command. Defaults cover npm/pnpm/yarn/bun test, vitest/jest/mocha/ava, pytest, python -m pytest/unittest, node --test, go test, cargo test, dotnet test, Maven/Gradle, make test/check/verify, and test/check scripts. |
-| `blockedDelegationTools` | `subagent`, `subagent_fork`, `workflow` | Extra member-creation tools denied while the orchestrator is active. The default three cannot be re-enabled through this field. |
-| `presets` | `team-implementer`, `team-tester`, `team-reviewer` | Agent preset ids used for spawn roles and the reviewer. The shipped patch inserts compatible presets. |
+| `blockedDelegationTools` | `subagent`, `subagent_fork`, `workflow`, `team_task_create`, `team_task_update` | Extra member-creation / built-in task-board write tools denied while the orchestrator is active. The default entries cannot be re-enabled through this field. Read-only built-in `team_task_list`/`team_task_get` remain available, but this plugin keeps its own ledger. |
+| `presets` | `team-implementer`, `team-tester`, `team-reviewer` | Agent preset ids used for spawn roles and the reviewer. The shipped patch inserts compatible presets plus the optional no-shell `team-tester-readonly` and second reviewer `team-reviewer-alt`; point `presets.tester` at the no-shell preset or set `reviewerPresets: ["team-reviewer", "team-reviewer-alt"]` to use them. |
 
 Limits are per Team Lead Session (the root of the subagent tree). A child cannot call
 `dispatch_task`, `review_agent`, `run_verification`, or `merge_change`; those tools require the
@@ -387,7 +509,10 @@ The gate binds evidence to the actual workspace tree, not just to session events
 hashes come from `lib/workspace_evidence.js`, which snapshots the Team Lead's resolved session
 working directory (`ctx.workingDirectory.get(root.session)`, never `process.cwd()`):
 
-- A temporary bare repository is created with `git init --bare` under the OS temp directory.
+- A shadow bare repository is created with `git init --bare` under `<stateDir>/evidence`
+  (default `<DSH_HOME>/cache/agent-team-for-software/evidence`). Repository directories are
+  deterministic hashes of the workspace root; an existing repository is reused instead of
+  re-initialized so baseline tree objects survive a process restart.
   Each snapshot runs `git add -A` and `git write-tree` with `GIT_DIR`, `GIT_WORK_TREE`, and a
   fresh `GIT_INDEX_FILE` supplied through a clean environment: inherited `GIT_*` variables and
   global/system git config are excluded, fixed argv is used (no shell), and each command has a
@@ -406,8 +531,12 @@ working directory (`ctx.workingDirectory.get(root.session)`, never `process.cwd(
   `git diff --name-status -z --no-renames`. `diffHash` is the SHA-256 of the **complete** diff
   text. The changed-file list is capped at 200 entries in evidence, while the full existing
   changed-file set is used for the reviewer read audit.
-- Temporary shadow repositories and indexes are removed when the plugin is disposed through
-  the Service's `ctx.effect` cleanup.
+- Shadow repositories and baseline objects persist across plugin dispose; the Service's
+  `ctx.effect` cleanup only clears in-memory handles. Temporary snapshot indexes are removed
+  after each snapshot. Direct `new WorkspaceEvidenceStore()` use without `baseDir` remains
+  ephemeral (random temp directory removed on dispose) for tests and non-Service callers.
+  The persistent cache is not garbage-collected automatically; prune old state/repositories
+  manually when no Team session needs recovery.
 
 Snapshot operations are synchronous so the merge guard can run inside a synchronous tool
 guard; protected Lead calls may therefore block briefly while git runs, bounded by the
@@ -418,10 +547,77 @@ rather than skipping the tree check.
 a Team Lead and workspace is reused by later dispatches, verification, review, and merge, so
 the cumulative diff covers all edits since that dispatch. A dispatch in a different workspace
 captures a new baseline. `run_verification` and `review_agent` never create a baseline lazily:
-without one they fail with `TEAM_BASELINE_UNAVAILABLE`. Baselines are in memory and are lost on
-plugin reload. When the Session already contains version-2 tree-bound evidence, a post-reload
-dispatch fails with `TEAM_BASELINE_RECOVERY_REQUIRED` rather than silently re-baselining the
-current (possibly dirty) tree; durable baseline persistence/recovery is a follow-up.
+without one they fail with `TEAM_BASELINE_UNAVAILABLE`.
+
+### Durable state and reload recovery
+
+`stateDir` (config, default empty = `<DSH_HOME>/cache/agent-team-for-software`) holds:
+
+- `state/<sha256(rootId)>.json` — the per-root baseline metadata and ledger snapshot:
+  `rootId`, `workspaceRoot`, `baseTreeHash`, `capturedAt`, `updatedAt`, plus ledger `members`,
+  `active`, `tokensSpent`, `chargedByMember`, `tasks`, and `taskOrder`. Writes are atomic
+  (temporary file + rename) and are validated strictly on read.
+- `evidence/shadow-<hash(workspaceRoot)>.git/` — persistent shadow repositories containing the
+  baseline and current tree objects used for cumulative diffs.
+- `worktrees/<uuid>/` — short-lived detached worktrees for `isolation: "worktree"` tasks, created
+  from a shadow-repo snapshot commit and removed when the dispatch settles. A host crash or a
+  failed teardown can leave a directory under `worktrees/`; it is not part of the ledger and
+  contains task work-in-progress, so treat the cache as user data.
+- `locks/<sha256(rootId)>.lock` — per-root writer lease (`rootId`, `pid`, `acquiredAt`, random
+  `token`). Acquired lazily on the first guarded/evidence call for the root and held for the
+  Service lifetime; a second live Service/process (including another Service in the same
+  process) fails closed with `TEAM_STATE_LOCKED` before reading/writing that root's ledger.
+  Released on dispose/reload; locks owned by a dead PID are reclaimed immediately, and an
+  unreadable lock is reclaimed only after 24h. A live owner is never stolen based on age.
+  Read-only `team_status` inspection does not acquire a lease or create lock files.
+
+The state file is written at baseline capture and after ledger/task/accounting changes. On
+first use of a root after a reload, the Service reads it and restores task records, task order,
+member count, token spend, and charged-by-member usage before checking task ids, dependencies,
+or the latest completed task. When the recorded `workspaceRoot` matches the current session
+workspace and the persistent repository exists, the same baseline (`baseTreeHash` and
+`capturedAt`) is restored without re-capturing, so old tree-bound verification/review evidence
+can still authorize merge. A matching state with a missing baseline repository fails closed
+with `TEAM_BASELINE_RECOVERY_REQUIRED`; missing state with prior version-2 evidence fails closed
+the same way; malformed/inconsistent state throws `TEAM_STATE_INVALID`; inability to write state
+throws `TEAM_STATE_PERSIST_FAILED` and rolls back the baseline/task record. A different
+workspace captures a new baseline and updates the state file while preserving the ledger.
+The root lease is acquired before recovery/dependency checks on mutating/guarded tools
+(dispatch, review, verification, merge) and released by `disposeEvidence` on plugin
+dispose/reload. This prevents two live instances from overwriting the same root's state; it
+does not merge concurrent ledgers, so a second instance fails closed rather than guessing.
+
+Reload limitations: `active` is reset to 0 and in-flight reservations are not resumed, because
+there is no live member to hold them after a reload; already-created members remain counted in
+`members` and their observed/estimated tokens remain charged. A member interrupted by a reload
+is not reattached. Age-based retention (`stateRetentionDays`, default 30; `0` disables) runs
+lazily on the next baseline capture: expired state files, unreferenced old shadow repos,
+orphaned write temp files, and stale worktrees older than 24h are removed. Retention is not
+cross-process locked and is not a backup system; interrupted/deferred entries can remain
+until a later baseline, and the cache contains task outputs/summaries. Protect the cache
+directory as user data. The Session log remains the evidence source; the state file is the
+durable ledger/baseline cache. Evidence format remains version **2**.
+
+### Member deadlines and token circuit breaker
+
+`runMember` races activation creation and `activation.result` against the member
+`memberTimeoutMs` deadline (default 30 minutes) and an internal `AbortController` linked to
+the caller signal. On timeout it sets `TEAM_MEMBER_TIMEOUT`, aborts the signal passed to
+`startActivation`, attempts `activation.dispose()` best-effort, releases the reservation, and
+records no task. In shared mode, if the child ignores the abort or teardown fails, partial
+workspace changes can remain; the Lead must inspect them and cannot merge without fresh
+verification and review. In worktree mode the partial changes stay in the discarded worktree
+and the main workspace is not modified.
+A parent abort or other abort without a stored reason surfaces as `TEAM_MEMBER_ABORTED`.
+
+Observed child usage is charged on `assistant/message` events. While a member is active, the
+orchestrator checks `tokensSpent > tokenBudget`; exceeding the budget aborts the member with
+`TEAM_TOKEN_BUDGET` and records no task. The over-budget spend remains charged and durable, so
+the next dispatch is rejected until the Session budget is raised or a new Session starts.
+`maxMembers` and `maxConcurrent` still gate at reservation. Automatic retry classification,
+max-step limits, cancellation inboxes, and per-root state export are not implemented.
+Cross-process root leases prevent concurrent writers; retention GC is still best-effort and
+not separately coordinated across processes.
 
 Evidence format version is **2** (`EVIDENCE_VERSION = 2`). Version 1 dispatch, verification,
 and review metadata from older plugin builds no longer counts; live guards reject legacy or
@@ -488,7 +684,10 @@ reviewer and builds the prompt from runtime data:
 
 **Read coverage audit.** Reviewer tool calls are recorded with their arguments. When the
 cumulative diff contains existing changed files (anything other than deletions), at least one
-successful `read` call must target one of them. Failed `read` results (`isError: true`) are
+successful `read` call must target one of them (`reviewCoverage: "any"`, the default); with
+`reviewCoverage: "all"`, every existing changed file must be matched by a successful read,
+and partial coverage rejects with `TEAM_REVIEW_AUDIT_FAILED` plus `uncoveredFiles`. Failed
+`read` results (`isError: true`) are
 ignored; a failed read cannot satisfy either changed-file coverage or the generic fallback.
 Existing changed files are listed first in the reviewer prompt, so even a capped changed-file
 list still names readable changed files when they exist. Read targets are normalized against
@@ -508,6 +707,140 @@ failure rejects the review as unavailable.
 The reviewer uses its own fresh session and a restricted preset. Its session is scanned for
 illegal tool calls, so a denied-but-attempted write, shell call, or merge still rejects the
 review. The role guard also denies such calls at runtime.
+
+### Write scopes, writer ownership, and human approval
+
+**Write scopes.** `dispatch_task` accepts optional `writeScopes`: workspace-relative glob
+patterns (`*` matches within one path segment, `**` matches zero or more segments, `?` matches
+one non-slash character; a literal scope also owns paths below it as a directory). Omitted
+defaults are `["**"]` for implementer and
+`["test/**", "tests/**", "**/*.test.*", "**/*.spec.*", "**/__tests__/**"]` for tester; explicit
+`[]` allows no file writes. Patterns that are absolute, contain a drive/UNC prefix or `..`,
+are empty, exceed 32 entries, or exceed 240 characters are rejected with
+`TEAM_WRITE_SCOPES_INVALID` before a baseline or member exists. The effective scopes appear in
+the member prompt and in the dispatch result, task record, and durable state.
+
+**File-tool enforcement.** While a member is active, `write`, `edit`, and `apply_patch` calls
+are checked before execution. Targets are resolved against the member workspace; every
+`apply_patch` file header and `*** Move to:` target is checked. Lexical escapes and
+symlink/junction escapes are rejected: existing link components and the nearest existing
+ancestor of a new target are canonicalized, including broken links, so a link inside the
+workspace cannot redirect a write outside it (`TEAM_WRITE_SCOPE_OUTSIDE_WORKSPACE`, surfaced
+as `TEAM_WRITE_SCOPE_DENIED`). Malformed/unverifiable arguments use
+`TEAM_WRITE_SCOPE_UNVERIFIABLE`. `allowShell: false` removes `pwsh`/`bash` from the member's
+runtime boundary and guard (`TEAM_SHELL_DISABLED`); otherwise shell tools are allowed but not
+path-scoped by the guard. The optional `team-tester-readonly` preset removes shell for a
+tester by profile configuration.
+
+**Post-task scope audit.** For restricted scopes, `dispatch_task` snapshots the tree when the
+task starts and again after the member settles, diffs them, and rejects the task with
+`TEAM_WRITE_SCOPE_VIOLATION` if any actual changed file is outside scope (or the changed-file
+list is truncated and cannot be verified). In shared mode the member has already run: its
+changes remain in the workspace, the task is not recorded, and the Lead must inspect/revert
+them before retrying. In worktree mode the worktree changes are discarded and the main
+workspace stays untouched. Unrestricted shared implementer tasks (`**`) skip this extra
+audit. Shell changes are therefore caught after the fact if they leave out-of-scope files;
+in a worktree they cannot reach the main workspace at all.
+
+For every implementer task, the reported `changed_files` array is normalized and compared
+with the actual task diff (changed, added, deleted, and moved targets included). A missing
+report, extra/unmodified reported path, invalid/outside path, or truncated diff rejects the
+task with `TEAM_CHANGED_FILES_MISMATCH`; the task is not recorded and changes remain for Lead
+inspection in shared mode (or are discarded in worktree mode).
+
+**Writer serialization and parallel worktrees.** Shared-workspace implementer and tester
+tasks are serialized conservatively per Team Lead: only one may be active at a time; a second
+shared writer dispatch is rejected with `TEAM_WRITE_SCOPE_CONFLICT` before creating a child.
+Read-only reviewers are not writers and can overlap. While any writer is active, the Lead is
+also denied workspace mutations and shell-backed `run_verification` with
+`TEAM_WRITE_LEASE_HELD`; pure reads, role/status inspection, review, merge authorization, and
+dispatch (which reports the writer conflict) remain available. External OS edits cannot be
+blocked by this guard and still fail closed in tree audits.
+
+**Worktree isolation.** `isolation: "worktree"` (or config `isolationMode: "worktree"`)
+creates a detached git worktree under `<stateDir>/worktrees/` from a snapshot commit in the
+plugin's shadow repo. The member's session `cwd` is set to that worktree (`startActivation`
+`cwd`), its file-tool guard resolves paths against the worktree, and shell changes stay
+inside it. The worktree contains the snapshot's non-ignored files only: ignored dependency
+directories (for example `node_modules`) are not materialized, so tasks needing them should
+use shared mode or a setup step. After a successful run the worktree diff is scope- and
+report-audited; only then are changed files copied/deleted in the main workspace
+(`integrateWorktreeChanges`). The main workspace is re-snapshotted before integration: any
+concurrent change to the same file rejects the task with
+`TEAM_WORKTREE_INTEGRATION_CONFLICT` without overwriting it; unsafe paths, symlinks, or
+non-regular files reject with `TEAM_WORKTREE_INTEGRATION_UNSAFE`; mid-apply I/O failures use
+`TEAM_WORKTREE_INTEGRATION_FAILED`. Rejected, timed-out, out-of-scope, or conflicting runs
+discard the worktree and never modify main. Accepted worktree tasks record
+`isolation: "worktree"`.
+
+Parallel writers are allowed only when every active writer and the new task use
+`isolation: "worktree"` and their `writeScopes` are provably disjoint
+(`writeScopesCanRunInParallel`: empty scopes are disjoint; literals, literal prefixes, and
+glob static prefixes are compared conservatively, with any uncertain pattern treated as
+overlapping). Each worktree starts from the same snapshot; when the first integrates, the
+second re-checks main changes and applies only its disjoint files. Overlapping/uncertain
+scope pairs, or any shared writer, reject with `TEAM_WRITE_SCOPE_CONFLICT`. Integration is
+file-copy based, not a three-way content merge; changed files are audited against the task
+snapshot, not rebased onto the other task's edits. (A workspace switch starts a new baseline
+but does not add a second writer slot.)
+
+**Human approval.** `requireMergeApproval: true` (the default; set false only for automation
+that intentionally skips human confirmation) makes the model-facing
+`merge_change` tool run the deterministic evidence gate first and, only if it passes, call
+`ctx.userQuestions.ask` with an `approval` question (`merge-approval`) showing the change,
+reviewed task, evidence ids, tree, and baseline. Only an explicit `Approve` selection authorizes;
+rejection throws `TEAM_MERGE_APPROVAL_DENIED`, an unavailable `userQuestions` service throws
+`TEAM_MERGE_APPROVAL_UNAVAILABLE`, and ask errors/aborts throw `TEAM_MERGE_APPROVAL_FAILED`. An
+approved call includes `humanApproval: { required: true, approved: true, questionId }` in its
+result and in its `software-team:merge` presentation metadata. The merge gate also checks for
+a human-approved `merge_change` bound to the current `treeHash`/`baseTreeHash`/`diffHash`
+after the latest passing review: protected shell git and named merge/commit tools without it
+are denied with `MERGE_HUMAN_APPROVAL_REQUIRED`; with it they proceed through the normal
+evidence gate. Direct `Service.authorizeMerge` callers are not covered, and actual merge/push
+still requires a separate protected execution. For production use, keep this enabled together
+with external branch protection and review.
+
+**Review quorum.** `requiredReviewPasses` (1..9, default 1) supports high-risk changes that
+need more than one independent opinion. When set to N > 1, the merge gate additionally counts
+**distinct** `reviewerChildId`s with passing, read-only-audited reviews that occurred after
+the latest matching verification and after the latest code-changing call, cover the latest
+completed task, and bind to the current `treeHash`/`baseTreeHash`/`diffHash`. Reviews from an
+implementation member or the same reviewer child do not count twice. Fewer than N qualifying
+reviews denies merge/protected shell git with `MERGE_REVIEW_QUORUM` before any human approval
+question; `inspectMergeEvidence` and `team_status.mergeReadiness` expose `reviewQuorum`
+(`required`, `received`, `reviewerChildIds`, `reviewIds`, `requiredPresets`, `receivedPresets`,
+`reviewerPresets`, `requiredRoutes`, `receivedRoutes`, `reviewerRoutes`). The base guard still requires the latest review to pass and be fresh; a
+quorum review from an older tree is not counted. With a multi-preset `reviewerPresets` pool,
+`review_agent` rotates each call to the pool preset with the fewest fresh passing reviews for
+the current tree, and the quorum must use at least `min(requiredReviewPasses, pool size)`
+distinct presets (each preset must also be in the pool). `reviewerModels` binds each preset in
+the pool to a `"provider/model"` route; each reviewer is started with `agentOptions`, the
+review result/inspection records `reviewerProvider`/`reviewerModel`, and the quorum requires
+distinct model routes as well. The profile must allow those subagent model routes and define
+the presets; without `reviewerModels`, the plugin enforces distinct preset ids and reviewer
+children, not model identity.
+
+**Least-privilege limits.** The reviewer is read-only (`read`, `glob`, `grep`, plus the capture
+tool). Tester file-tool writes default to test paths; a tester can still request explicit
+broader scopes or use shell unless the task sets `allowShell: false` or the profile points
+`presets.tester` at `team-tester-readonly`. `memberPermissionPreset` applies a DSH permission
+preset (for example `workspace-write`) to every member child session and fails closed if it
+cannot be enforced; in the live E2E member child logs confirmed the workspace-write filesystem
+sandbox. Network access and credentials remain governed by the Host/profile/OS (the plugin
+does not provide egress blocking or short-lived credentials); see
+[docs/SECURITY.md](docs/SECURITY.md). Use the no-shell presets where needed and add
+high-impact tools to `protectedTools`.
+
+**Status and evaluation.** `team_status` is a read-only Lead tool (in the read-only evidence
+set, so calling it does not invalidate verification/review evidence). It reports limits,
+budget/member usage, task ledger summaries, the active writer, baseline and durable-state
+health, merge readiness, evidence counts, and recent tool errors. `lib/team_metrics.js`
+summarizes Session events; `scripts/eval-summary.mjs` reads exported Session logs (JSONL or
+zstd) and emits per-run/aggregate metrics; `scripts/eval-compare.mjs` compares single-Agent
+and team arms from a manifest. Optional `otelEndpoint` exports best-effort OTLP/HTTP spans for
+dispatch, verification, review, merge, approval, retry, cancellation, and export events.
+See [docs/EVALUATION.md](docs/EVALUATION.md) for the measurement plan and the one-task live
+micro-benchmark (k=1, not statistically meaningful).
 
 ### Freshness and latest attempts
 
@@ -590,12 +923,15 @@ tool-specific handling outside this bundle if such a tool exists in your profile
 - `maxMembers` counts every created member, including reviewers and blocked/failed outputs
   once the child was established. A dispatch that fails before child creation releases its
   membership and concurrency reservations.
-- The task ledger, member counts, token accounting, and workspace baselines are in memory.
-  Reloading the plugin resets them. Completed task ids and version 2 session-log evidence remain
-  in the Session log, but dependency lookups for new dispatches require tasks completed since
-  the reload, and a baseline-less Session with prior version-2 evidence refuses a new baseline
-  rather than silently hiding earlier changes. Start a new Team Lead Session after a reload
-  until durable baseline recovery is implemented.
+- The task ledger, member counts, token accounting, and workspace baselines are persisted under
+  `stateDir` (default `<DSH_HOME>/cache/agent-team-for-software`). Reloading the plugin restores
+  them from the per-root state file and persistent shadow repository, so completed tasks remain
+  usable for dependencies/review and old version-2 evidence stays valid when the tree matches.
+  Active reservations are reset to 0 on reload; `members` and token spend are kept. Missing
+  state with prior evidence, corrupt state, a missing baseline repository, or a failed state
+  write fails closed rather than resetting usage or adopting a dirty tree. The cache is
+  age-pruned (`stateRetentionDays`, default 30; applied lazily at the next baseline capture;
+  `0` disables) and contains task outputs; see "Durable state and reload recovery".
 - Spawn payloads are built only from declared inputs and compact artifacts of named
   completed dependencies. An undeclared argument such as `debugTrace`, `history`, or
   `parentTranscript` is rejected before any member is created; raw parent history is never
@@ -635,7 +971,7 @@ Session/composer slot props (`useSessions`, `useSessionStatus`, `useSessionRetai
 `useDocumentPortal`), and renders its copy through the Client locale service.
 
 `merge_change` is an authorization gate, not a git implementation. The bundle uses git only for
-read-only shadow snapshots and diffs inside an OS-temporary bare repository; it does not create
+read-only shadow snapshots and diffs inside a shadow bare repository under the plugin state directory; it does not create
 or rewrite branches, commits, indexes, refs, or working trees in the project. Use a protected
 merge/commit tool or a guarded git command after authorization. The plugin's own presets and
 tool set target the native tool root; PTC programs (`run_code`) are not a supported evidence
@@ -663,7 +999,8 @@ P0-2 additions are covered by focused tests using real temporary workspaces and 
 - shadow-git snapshots in non-git and real git workspaces: baseline, modification, addition,
   deletion, `.gitignore` handling, tree/diff/changed-file results, unchanged project files and
   `.git` metadata, changed-file caps, unavailable workspace/git failures, and temporary
-  directory cleanup on dispose;
+  directory cleanup on dispose (ephemeral default), plus persistent repositories surviving
+  dispose and baseline objects being reused by a new store;
 - merge guard tree binding: matching hashes, unavailable/malformed current state, missing tree
   fields, verification/review/base/diff mismatches, legacy version 1 rejection, and protected
   shell git operations; compound protected shell commands are rejected before they can mutate
@@ -679,13 +1016,134 @@ P0-2 additions are covered by focused tests using real temporary workspaces and 
   matching and rejecting a later workspace edit, review rejection on concurrent workspace
   change, workdir containment and recorded workdir, fail-closed reload without a durable
   baseline, missing-baseline failure, post-run capture failure, dispose cleanup, plus tool
-  schema/presentationMeta and `index.d.ts` wiring.
+  schema/presentationMeta and `index.d.ts` wiring;
+- P0-3 durable state with real temp workspaces, state directories, and git: reload recovery of
+  the same baseline and ledger, old verification/review evidence authorizing merge after
+  reload, fresh verification/review after reload binding to the recovered baseline, review and
+  tester dispatch using restored dependencies, restored member/token limits,
+  stateDir absolute/default validation, workspace switch preserving the ledger while capturing
+  a new baseline, missing state with prior evidence (`TEAM_BASELINE_RECOVERY_REQUIRED`), missing
+  baseline repository, corrupt JSON and unsupported schema (`TEAM_STATE_INVALID`), state write
+  failure rolling back the baseline (`TEAM_STATE_PERSIST_FAILED`), and active reservations
+  resetting to 0;
+- P0-4 write-scope tests: glob normalization and invalid-pattern rejection (absolute, drive,
+  `..`, empty, size/count caps), glob and literal-directory matching, tester default scopes,
+  write/edit/apply_patch path extraction including `*** Move to:` and escape/unverifiable
+  cases, before-execution file-tool denials, accepted scoped tasks and recorded scopes,
+  shell-like out-of-scope changes rejecting the task (`TEAM_WRITE_SCOPE_VIOLATION`) without
+  recording it, and concurrent writer serialization (`TEAM_WRITE_SCOPE_CONFLICT`);
+- P0-5 approval tests: default true, boolean config validation, approval asked only after a
+  passing evidence gate, explicit approval recorded in `humanApproval`, rejection
+  (`TEAM_MERGE_APPROVAL_DENIED`), unavailable `userQuestions` (`TEAM_MERGE_APPROVAL_UNAVAILABLE`),
+  no approval question when the deterministic gate already denied, and approval coverage of
+  protected shell git (denied before, allowed after an approved `merge_change`);
+- P0-3 fault-control tests: `memberTimeoutMs` default/validation, a hanging member aborted
+  with `TEAM_MEMBER_TIMEOUT` and no recorded task, and observed usage above `tokenBudget`
+  aborting the member with `TEAM_TOKEN_BUDGET` while the over-budget spend remains durable;
+- hardening tests: symlink/junction escape rejection for write/edit/apply_patch, implementer
+  `changed_files` mismatch rejection, `allowShell=false` runtime restriction/guard/prompt,
+  Lead write-lease denials (mutations and verification) while a writer is active, approval
+  coverage of protected shell git (`MERGE_HUMAN_APPROVAL_REQUIRED` before, allowed after an
+  approved `merge_change`), read-only `team_status` reports (usage/tasks/baseline/merge
+  readiness/metrics) that do not invalidate evidence, `team_metrics` summaries, and the
+  `eval-summary` CLI reading a Session log.
+- worktree isolation tests (real temp workspaces/git): shadow-repo worktree creation, content
+  hash equality with the snapshot tree, worktree diffs, and cleanup; a worktree member runs
+  with an isolated `cwd`, edits/deletions stay out of main until acceptance, and accepted
+  changes integrate; out-of-scope worktree changes are discarded with main untouched;
+  concurrent main edits cause `TEAM_WORKTREE_INTEGRATION_CONFLICT` without overwrite; two
+  provably disjoint worktree writers run concurrently and both integrate; overlapping or
+  shared-vs-worktree writers are rejected before a child is created; conservative
+  `writeScopesCanRunInParallel` cases; config `isolationMode` defaulting and invalid
+  `isolation` input rejection before baseline/child.
+- operational hardening tests: age-based cache pruning (`pruneStateCache`) removes expired
+  state files, orphaned write temp files, stale unlisted worktrees, and unreferenced old
+  shadow repos while keeping fresh/active/referenced data and no-op retention 0; strict
+  `reviewCoverage: "all"` rejects a partial review and accepts one reading every changed file;
+  verification `outputHash`/`outputChars` bind the full output and match metadata.
+- verification matrix tests: all steps run and pass with labels/checks/output hashes; a failed
+  step fails the whole verification but still records later steps and blocks merge
+  (`MERGE_VERIFICATION_FAILED`); malformed combinations (command+matrix, labels mismatch,
+  empty/9-step/duplicate-label matrices) reject before any shell runs.
+- review quorum tests: `requiredReviewPasses` default/range validation; with 2, one passing
+  review denies merge with `MERGE_REVIEW_QUORUM` before human approval, a second distinct
+  reviewer passes, and inspection reports both reviewer child ids/review ids.
+- reviewer preset pool tests: config default/validation; with two presets and quorum 2, the
+  first review uses the first preset and the next rotates to the unused preset;
+  `MERGE_REVIEW_QUORUM` reports the distinct-preset shortfall; after both presets pass,
+  inspection reports `requiredPresets/receivedPresets/reviewerPresets`.
+- root-lease tests: a live concurrent owner (including a second Service in this process)
+  rejects with `TEAM_STATE_LOCKED`; release permits reacquisition; dead-PID locks are
+  reclaimed immediately; unreadable fresh locks are not stolen while old ones are;
+  token-mismatched release does not delete another owner's lock; a second live Service is
+  blocked until the first disposes, then recovers state and dispatches; read-only
+  `team_status` acquires no lease and creates no lock directory before any writer exists.
+- A registered-tool schema sanity test enforces DSH's `additionalProperties` rule on
+  every object schema (the rule that caught the nested approval schema on live reload).
+- reviewer model routing tests: `reviewerModels` config default/alignment/duplicate/invalid
+  route validation; routed review children receive `agentOptions {provider, model}` and the
+  review result/inspection carry `reviewerProvider`/`reviewerModel`; a single configured route
+  is enforced even with `requiredReviewPasses: 1`; quorum 2 + two presets + two routes requires
+  distinct routes (`MERGE_REVIEW_QUORUM` on missing/same-route reviews) and reports
+  `requiredRoutes`/`receivedRoutes`/`reviewerRoutes`.
+- step, retry, cancellation, export, and artifact tests: `maxMemberSteps` aborts with
+  `TEAM_MEMBER_STEPS_EXCEEDED` without recording a task and keeps observed usage charged;
+  `maxMemberRetries` retries a timed-out worktree member on a fresh worktree and succeeds,
+  while non-retryable step-limit failures run once and carry `details.retryClassification`;
+  `team_cancel` aborts an active worktree member (`TEAM_MEMBER_CANCELLED`), leaves main
+  untouched, records no task, cleans the worktree, and reports `TEAM_MEMBER_NOT_FOUND` for an
+  unknown task; `team_export` writes a hash/size-bound root bundle (status + durable state) and
+  does not invalidate evidence; accepted tasks write hashed artifacts returned in the task
+  output and recorded in the ledger/state.
+- member permission preset tests: every implementer/reviewer child receives
+  `permissionPresets.set(childSession, configuredPreset)`; a missing permissionPresets service
+  fails closed with `TEAM_PERMISSION_PRESET_UNAVAILABLE` before any child starts and records
+  no task; config validates `memberPermissionPreset` as a string.
+- direct OTLP tests: `otlpTraceUrl` normalization; one span per event with service resource,
+  attributes, timing, status, and a per-Service trace id; disabled emitter is a no-op; endpoint
+  failure is counted and never thrown; real workflow emits dispatch, verification, review,
+  merge, and human-approved spans with reviewer model attributes and succeeds.
+- evaluation CLI tests: `eval-compare` computes `passAt1`, `passAtK`, k, tokens per success,
+  rework, human approvals, per-task rows, and team-minus-single deltas from a synthetic manifest.
 
-The current dependency-free suite has **95 tests**. The `delegationMode` behavior and the P0-2
-workspace tree binding, blind review, and evidence version 2 behavior are covered by unit and
-stubbed-host tests, plus the live smoke checks below.
+The current dependency-free suite has **179 tests**.
 
-Live checks after P0-1/P0-2 on DSH `0.3.0-rc.3` on Windows (this session):
+### Live Team Lead Session E2E (headless, DSH 0.3.0-rc.3, Windows)
+
+A new Team Lead Session was run from a dedicated `team-e2e` headless profile that loads this
+bundle, and passed the full workflow:
+
+- `dispatch_task` implementer `e2e-impl` ran in a worktree with `allowShell: false` and scopes
+  `src/calc.js`/`test/calc.test.js`; its changes were audited and integrated; the artifact was
+  written/hashed; the worktree was removed.
+- `run_verification` ran the two-step matrix `node --test` and
+  `node --test test/calc.test.js`: both passed, exit 0, with recorded tree/diff/output hashes.
+- `review_agent` A: `team-reviewer`, actual model `deepseek-official/deepseek-v4-flash`,
+  `pass`; review B: `team-reviewer-alt`, actual model
+  `deepseek-official/deepseek-v4-pro`, `pass`. Reviewer child Session logs confirmed the
+  models and read-only tool use. `merge_change` authorized with both reviews under
+  `requiredReviewPasses: 2` and aligned `reviewerModels`.
+- Member child logs show `permission/preset: workspace-write` and
+  `sandbox/mode: workspace-write` after activation, confirming `memberPermissionPreset`.
+- The headless profile has no human answerer, so this run set `requireMergeApproval: false`;
+  **human approval was not exercised live** (desktop CUA access timed out and was not retried).
+  A second headless run with `requireMergeApproval: true` passed dispatch, matrix, and both
+  reviews, then failed closed at `merge_change` with `TEAM_MERGE_APPROVAL_UNAVAILABLE`
+  ("no user-questions answerer accepted the request"); that probe fixed the optional-service
+  lookup to use `ctx.get('userQuestions')` instead of a throwing property access.
+- A real single-Agent baseline (separate profile without this plugin) passed the same task;
+  the one-task micro-benchmark cost 37,639 tokens / 6.3s for single versus
+  122,462 tokens / 33.2s for team (k=1; not statistically meaningful). Details and
+  limitations are in [docs/EVALUATION.md](docs/EVALUATION.md) and
+  [docs/SECURITY.md](docs/SECURITY.md).
+
+Earlier worktree/parallel-writer behavior is covered by real-git harness tests. The legacy
+desktop Session used for development predates durable state and still correctly fails closed
+for team dispatch (`TEAM_BASELINE_RECOVERY_REQUIRED`); it was not bypassed. After the final
+reload, DSH schema loading and the read-only `team_status`/`team_roles` probes succeeded
+without creating a state file for that legacy session.
+
+Live checks after P0-1/P0-2 on DSH `0.3.0-rc.3` on Windows (before P0-3 was added):
 
 - `plugin_manager` reloaded `include:agent-team-for-software` (`application: applied`, no
   warnings); after the reload `team_roles` reported `Delegation mode: auto` and the new
@@ -756,12 +1214,23 @@ Revalidated on DSH `0.3.0-rc.3` on Windows (before `delegationMode` and P0-2 wer
 - `lib/roles.js` — `RoleRegistry`, role contracts, validation, minimal payload builder, blind reviewer evidence sections, and diff/excerpt truncation.
 - `lib/ledger.js` — member, concurrency, token, and task ledger.
 - `lib/merge_guard.js` — evidence scanner, shell command inspection, tree-binding checks, and guard decisions.
-- `lib/workspace_evidence.js` — shadow-git baseline/current tree snapshots, cumulative diffs, changed files, and temp cleanup.
+- `lib/workspace_evidence.js` — shadow-git baseline/current tree snapshots, cumulative diffs, changed files, persistent repos, shadow-repo detached worktree creation/cleanup, and temp cleanup.
+- `lib/durable_state.js` — `stateDir` resolution, per-root ledger/baseline state validation and atomic read/write.
+- `lib/write_scopes.js` — workspace-relative write-scope matching, conservative parallel-disjointness analysis, realpath containment, write/edit/apply_patch path extraction, and out-of-scope audit helpers.
+- `lib/team_metrics.js` — pure summary of tasks, verification/review/merge evidence, approvals, tokens, duration, and tool errors from Session events.
 - `lib/review_audit.js` — read-coverage audit with workspace-relative path normalization and Windows case handling.
 - `lib/tool-policy.js` — delegation-bypass and role-tool guard decisions.
 - `lib/protocol.js` — shared tool names, meta kinds, defaults, and patterns.
 - `lib/schema.js` — dependency-free JSON Schema subset validator.
 - `index.d.ts` — Service and module augmentation types.
-- `cordis.patch.yml` — plugin row, default limits (including `maxReviewDiffChars`), default `delegationMode`, and the three role presets.
+- `cordis.patch.yml` — plugin row, default limits (including `maxReviewDiffChars`, `memberTimeoutMs`, `stateDir`, `requireMergeApproval`), default `delegationMode`, blocked built-in team-task writers, and the role presets plus the optional no-shell `team-tester-readonly` and `team-reviewer-alt`.
+- `scripts/eval-summary.mjs`, `scripts/eval-compare.mjs`, `docs/EVALUATION.md` — offline Session-log metric helper, single-vs-team manifest comparison, and evaluation methodology plus the live micro-benchmark record.
+- `lib/otel.js` — dependency-free best-effort OTLP/HTTP JSON span exporter.
+- `lib/retry_policy.js` — pure retryable/non-retryable member-failure classification.
+- `docs/SECURITY.md` — enforced vs host/OS responsibilities (filesystem sandbox, network, credentials, human approval).
+- `.github/workflows/ci.yml` (repository root) — dependency-free CI on Windows/Linux, Node 22/24.
+- `CHANGELOG.md` — release summary and explicit not-implemented limits.
 - `locale/en.json`, `locale/zh.json`, `icon.svg` — Plugin Manager display metadata.
 - `test/`, `test-support/` — dependency-free unit, config-exposure, evidence-workflow, and client-model tests (`node --test`); workspace-evidence tests use git when available.
+
+The package version is `1.1.0` and its DSH peer/engine declarations target `0.3.0-rc.3`.

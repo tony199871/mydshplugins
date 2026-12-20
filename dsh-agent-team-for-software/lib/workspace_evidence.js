@@ -158,6 +158,10 @@ export class WorkspaceEvidenceStore {
    * @param {object} [options]
    * @param {string} [options.gitBinary]
    * @param {string} [options.tempParent]
+   * @param {string} [options.baseDir] Persistent shadow-repository directory.
+   *   When supplied, repositories survive `dispose()` and are reused by a new
+   *   store for the same workspace. When omitted, snapshots live in a random
+   *   temporary directory removed on dispose.
    * @param {number} [options.timeoutMs]
    * @param {number} [options.maxOutputBytes]
    * @param {number} [options.maxChangedFiles]
@@ -165,17 +169,20 @@ export class WorkspaceEvidenceStore {
   constructor({
     gitBinary = 'git',
     tempParent = os.tmpdir(),
+    baseDir,
     timeoutMs = GIT_TIMEOUT_MS,
     maxOutputBytes = MAX_GIT_OUTPUT_BYTES,
     maxChangedFiles = DEFAULT_MAX_CHANGED_FILES,
   } = {}) {
     this.gitBinary = gitBinary
     this.tempParent = tempParent
+    this.baseDir = typeof baseDir === 'string' && baseDir.length > 0 ? path.resolve(baseDir) : undefined
+    this.persistent = this.baseDir !== undefined
     this.timeoutMs = timeoutMs
     this.maxOutputBytes = maxOutputBytes
     this.maxChangedFiles = maxChangedFiles
     /** @type {string | undefined} */
-    this.tempDir = undefined
+    this.tempDir = this.baseDir
     /** @type {Map<string, { workspaceRoot: string, shadowDir: string, sequence: number }>} */
     this.repos = new Map()
     this.baseEnv = baseGitEnvironment()
@@ -194,15 +201,42 @@ export class WorkspaceEvidenceStore {
   ensureTempDirectory() {
     if (this.tempDir !== undefined && fs.existsSync(this.tempDir)) return this.tempDir
     try {
-      this.tempDir = fs.mkdtempSync(path.join(this.tempParent, 'dsh-team-evidence-'))
+      if (this.persistent) {
+        fs.mkdirSync(/** @type {string} */ (this.baseDir), { recursive: true })
+        this.tempDir = this.baseDir
+      } else {
+        this.tempDir = fs.mkdtempSync(path.join(this.tempParent, 'dsh-team-evidence-'))
+      }
     } catch (error) {
       throw evidenceUnavailable(
-        `Workspace tree evidence is unavailable: cannot create a temporary shadow git directory: ${error instanceof Error ? error.message : String(error)}`,
+        `Workspace tree evidence is unavailable: cannot create the shadow git directory: ${error instanceof Error ? error.message : String(error)}`,
         '',
         { stage: 'temp-dir' },
       )
     }
     return this.tempDir
+  }
+
+  /** @param {string} workspaceRoot @param {string} baseDir */
+  shadowDirectoryFor(workspaceRoot, baseDir) {
+    return path.join(baseDir, `shadow-${sha256Hex(this.repoKey(workspaceRoot)).slice(0, 24)}.git`)
+  }
+
+  /**
+   * Return true when a persistent shadow repository already exists for this
+   * workspace. Never creates or initializes a repository.
+   * @param {string} workspaceDir
+   */
+  hasRepository(workspaceDir) {
+    try {
+      const workspaceRoot = normalizeWorkspaceDirectory(workspaceDir)
+      const baseDir = this.tempDir ?? this.baseDir
+      if (baseDir === undefined || !fs.existsSync(baseDir)) return false
+      const shadowDir = this.shadowDirectoryFor(workspaceRoot, baseDir)
+      return fs.statSync(shadowDir).isDirectory() && fs.existsSync(path.join(shadowDir, 'HEAD'))
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -268,21 +302,31 @@ export class WorkspaceEvidenceStore {
     const existing = this.repos.get(key)
     if (existing !== undefined) return existing
     const tempDir = this.ensureTempDirectory()
-    const shadowDir = path.join(tempDir, `shadow-${this.repos.size + 1}.git`)
-    try {
-      fs.mkdirSync(shadowDir, { recursive: true })
-    } catch (error) {
-      throw evidenceUnavailable(
-        `Workspace tree evidence is unavailable: cannot create the shadow repository directory: ${error instanceof Error ? error.message : String(error)}`,
+    const shadowDir = this.shadowDirectoryFor(workspaceRoot, tempDir)
+    if (fs.existsSync(shadowDir)) {
+      if (!fs.existsSync(path.join(shadowDir, 'HEAD'))) {
+        throw evidenceUnavailable(
+          `Workspace tree evidence is unavailable: the existing shadow repository "${shadowDir}" is incomplete; refusing to replace it because its baseline objects may be needed for recovery.`,
+          workspaceRoot,
+          { stage: 'init', shadowDir },
+        )
+      }
+    } else {
+      try {
+        fs.mkdirSync(shadowDir, { recursive: true })
+      } catch (error) {
+        throw evidenceUnavailable(
+          `Workspace tree evidence is unavailable: cannot create the shadow repository directory: ${error instanceof Error ? error.message : String(error)}`,
+          workspaceRoot,
+          { stage: 'init' },
+        )
+      }
+      this.runGit('init --bare', ['init', '--bare', '--quiet', shadowDir], {
+        cwd: tempDir,
+        env: this.baseEnv,
         workspaceRoot,
-        { stage: 'init' },
-      )
+      })
     }
-    this.runGit('init --bare', ['init', '--bare', '--quiet', shadowDir], {
-      cwd: tempDir,
-      env: this.baseEnv,
-      workspaceRoot,
-    })
     // Never capture the project's own git metadata. A `.git` file (worktree or
     // submodule pointer) is excluded as well as a `.git` directory, at any
     // depth; this mirrors git's own refusal to track `.git`.
@@ -410,12 +454,119 @@ export class WorkspaceEvidenceStore {
     return this.diffTrees(workspaceRoot, options.baseTreeHash, treeHash, options)
   }
 
-  /** Remove every temporary shadow repository and index created by this store. */
+  /**
+   * Create a detached git worktree from an existing snapshot tree in the shadow
+   * repository. The snapshot commit lives only in the shadow repo; the project
+   * repository and its refs are untouched. The resulting directory contains the
+   * non-ignored files captured by the snapshot plus a `.git` pointer back to
+   * the shadow repo, so the member can use git-aware tools inside the worktree.
+   * @param {string} workspaceDir
+   * @param {string} treeHash
+   * @param {string} targetDir - absolute worktree path; must not exist yet.
+   */
+  createWorktreeSnapshot(workspaceDir, treeHash, targetDir) {
+    const workspaceRoot = normalizeWorkspaceDirectory(workspaceDir)
+    const base = validateTreeHash(treeHash, 'treeHash', workspaceRoot)
+    const target = path.resolve(targetDir)
+    if (fs.existsSync(target)) {
+      throw evidenceUnavailable(
+        `Workspace tree evidence is unavailable: worktree target "${target}" already exists.`,
+        workspaceRoot,
+        { stage: 'worktree-add', target },
+      )
+    }
+    const repo = this.ensureRepo(workspaceRoot)
+    const env = {
+      ...this.baseEnv,
+      GIT_DIR: repo.shadowDir,
+      GIT_AUTHOR_NAME: 'DSH Team',
+      GIT_AUTHOR_EMAIL: 'team@dsh.local',
+      GIT_COMMITTER_NAME: 'DSH Team',
+      GIT_COMMITTER_EMAIL: 'team@dsh.local',
+    }
+    try {
+      const commit = this.runGit('commit-tree', ['commit-tree', base, '-m', 'dsh-team snapshot'], {
+        cwd: workspaceRoot,
+        env,
+        workspaceRoot,
+      }).trim()
+      if (!TREE_HASH_PATTERN.test(commit)) {
+        throw evidenceUnavailable(
+          'Workspace tree evidence is unavailable: git commit-tree returned an unexpected commit hash.',
+          workspaceRoot,
+          { stage: 'worktree-commit' },
+        )
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      this.runGit('worktree add', ['worktree', 'add', '--detach', target, commit], {
+        cwd: workspaceRoot,
+        env,
+        workspaceRoot,
+      })
+      return { worktreeDir: target, commit, treeHash: base }
+    } catch (error) {
+      try {
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+      } catch {
+        // Best-effort cleanup of a partially created worktree.
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Best-effort removal of a worktree created by createWorktreeSnapshot. Always
+   * removes the directory; metadata is pruned from the shadow repo when possible.
+   * Never throws during teardown.
+   * @param {string} workspaceDir
+   * @param {string} targetDir
+   */
+  removeWorktree(workspaceDir, targetDir) {
+    const target = path.resolve(targetDir)
+    try {
+      const workspaceRoot = normalizeWorkspaceDirectory(workspaceDir)
+      const repo = this.ensureRepo(workspaceRoot)
+      const env = { ...this.baseEnv, GIT_DIR: repo.shadowDir }
+      try {
+        this.runGit('worktree remove', ['worktree', 'remove', '--force', target], {
+          cwd: workspaceRoot,
+          env,
+          workspaceRoot,
+        })
+      } catch {
+        // A missing/partially removed worktree is cleaned up below.
+      }
+      try {
+        this.runGit('worktree prune', ['worktree', 'prune'], {
+          cwd: workspaceRoot,
+          env,
+          workspaceRoot,
+        })
+      } catch {
+        // Metadata pruning is best effort during teardown.
+      }
+    } catch {
+      // Best-effort cleanup only.
+    } finally {
+      try {
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+      } catch {
+        // Best-effort cleanup only.
+      }
+    }
+  }
+
+  /**
+   * Clear in-memory repository handles. Ephemeral stores also remove their
+   * random temporary directory; persistent stores keep their repositories so a
+   * reloaded Service can recover the baseline tree objects.
+   */
   dispose() {
     const tempDir = this.tempDir
     this.tempDir = undefined
     this.repos.clear()
     if (tempDir === undefined) return
+    if (this.persistent) return
     try {
       fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
     } catch {

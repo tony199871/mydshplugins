@@ -1,0 +1,43 @@
+name: software-team-plugin-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node: ['22.x', '24.x']
+    defaults:
+      run:
+        working-directory: dsh-agent-team-for-software
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Environment facts
+        run: |
+          node --version
+          git --version
+      - name: Validate package, locale, and config manifests
+        run: |
+          node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('package.json','utf8')); for (const f of ['locale/en.json','locale/zh.json']) JSON.parse(fs.readFileSync(f,'utf8')); if (!p.dsh || !p.dsh.bundle) throw new Error('missing dsh.bundle'); console.log('manifests ok', p.version)"
+      - name: Syntax check JavaScript sources
+        run: |
+          node -e "const fs=require('fs'); const path=require('path'); const roots=['index.js','client.js','lib','scripts']; const files=[]; const walk=p=>{const s=fs.statSync(p); if (s.isDirectory()) for (const n of fs.readdirSync(p)) walk(path.join(p,n)); else if (/\\.(m?js)$/.test(p)) files.push(p)}; for (const r of roots) if (fs.existsSync(r)) walk(r); for (const f of files) { require('child_process').execFileSync(process.execPath, ['--check', f], {stdio:'inherit'}); } console.log('checked', files.length, 'files')"
+      - name: Dependency-free test suite
+        run: node --test
+      - name: Validate offline evaluation CLI on a synthetic log
+        run: |
+          node -e "const fs=require('fs'); const os=require('os'); const path=require('path'); const {spawnSync}=require('child_process'); const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ci-eval-')); const f=path.join(dir,'session.jsonl'); fs.writeFileSync(f, JSON.stringify({type:'session',id:'ci'})+'\n'); const r=spawnSync(process.execPath,['scripts/eval-summary.mjs',f],{encoding:'utf8'}); if (r.status!==0) { console.error(r.stderr); process.exit(1) } const out=JSON.parse(r.stdout); if (out.schemaVersion!==1 || out.runs.length!==1) throw new Error('eval-summary output invalid'); console.log('eval-summary ok')"

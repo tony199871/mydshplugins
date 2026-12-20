@@ -9,6 +9,17 @@
 # on PATH. Snapshots use a temporary shadow bare repository; the workspace and
 # its own .git metadata are never modified. maxReviewDiffChars bounds the diff
 # text shown to the blind reviewer (the full diff is still hashed).
+# Durable task ledger, member/token accounting, and baseline snapshots live
+# under stateDir (empty = <DSH_HOME>/cache/agent-team-for-software); the
+# workspace is never used for plugin state.
+# requireMergeApproval defaults to true: merge_change asks the human via
+# userQuestions after the deterministic evidence gate passes, and protected
+# shell git / named merge tools also require a human-approved merge_change
+# bound to the current tree. Set false only for automation that intentionally
+# skips the human gate.
+# isolationMode=shared serializes writers in the Lead workspace; worktree gives
+# each writer a detached shadow-repo snapshot worktree and integrates accepted
+# changes. dispatch_task's optional isolation overrides it per task.
 - insert:
     - id: agent-team-for-software
       name: dsh-agent-team-for-software
@@ -24,8 +35,21 @@
         maxFocusChars: 4000
         maxPayloadChars: 24000
         maxReviewDiffChars: 12000
+        stateDir: ''
+        stateRetentionDays: 30
+        otelEndpoint: ''
+        otelServiceName: dsh-agent-team-for-software
+        otelTimeoutMs: 2000
+        requireMergeApproval: true
         maxDependencies: 16
         verificationTimeoutMs: 600000
+        memberTimeoutMs: 1800000
+        maxMemberSteps: 200
+        maxMemberRetries: 0
+        memberPermissionPreset: ''
+        isolationMode: shared
+        reviewCoverage: any
+        requiredReviewPasses: 1
         maxSubagentDepth: 1
         spawnProvider: spawn
         forkProvider: fork
@@ -51,6 +75,10 @@
           - subagent
           - subagent_fork
           - workflow
+          - team_task_create
+          - team_task_update
+        reviewerPresets: []
+        reviewerModels: []
         presets:
           implementer: team-implementer
           tester: team-tester
@@ -71,6 +99,34 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: You are an independent software reviewer. Inspect the repository read-only with read, glob, and grep; never modify files or run commands. Return a structured verdict and concrete findings.
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+
+    # Optional second read-only reviewer persona for reviewerPresets pools
+    # (e.g. reviewerPresets: [team-reviewer, team-reviewer-alt]). Same read-only
+    # tool surface; model identity still follows the profile/preset runtime.
+    - id: preset-team-reviewer-alt
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: team-reviewer-alt
+        name: Team reviewer (adversarial)
+        description: Second read-only reviewer focused on edge cases, regressions, and specification gaps.
+        order: 14
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a second independent adversarial software reviewer. Inspect the repository read-only with read, glob, and grep; never modify files or run commands. Focus on edge cases, regressions, security and failure paths, and gaps between the diff and completion criteria. Read the runtime evidence carefully and return a structured verdict with concrete findings.
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:
@@ -121,6 +177,34 @@
             config:
               enableRunInBackground: false
               promoteOnTimeout: false
+
+    # Optional no-shell tester: can read and edit test files under writeScopes
+    # but has no shell/network execution surface. Point presets.tester at
+    # "team-tester-readonly" to use it; the Lead runs run_verification.
+    - id: preset-team-tester-readonly
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: team-tester-readonly
+        name: Team tester (no shell)
+        description: Writes/edits test files only and reports findings; no shell or command execution.
+        order: 13
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a read-only-tooling software tester. Inspect the repository and edit only test files inside your writeScopes; never run commands or scripts, and never modify production code. Report concrete findings; the Team Lead runs verification.
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: true
+              edit: true
+              applyPatch: true
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
 
     # Tester composition: may add or adjust tests and run the platform shell.
     - id: preset-team-tester

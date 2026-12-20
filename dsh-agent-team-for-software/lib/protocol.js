@@ -10,7 +10,9 @@ export const EVIDENCE_VERSION = 2
  * every call outside `allowedTools`; the visibility audit must not treat these
  * known runtime-injected tools as an unenforced role boundary.
  */
-export const RUNTIME_INJECTED_VISIBLE_TOOLS = Object.freeze(['cua_run_code'])
+/** Runtime communication tools that are non-workspace and allowed for members. */
+export const MEMBER_COMMUNICATION_TOOLS = Object.freeze(['send_message'])
+export const RUNTIME_INJECTED_VISIBLE_TOOLS = Object.freeze(['cua_run_code', ...MEMBER_COMMUNICATION_TOOLS])
 
 export const TOOL_NAMES = Object.freeze({
   dispatch: 'dispatch_task',
@@ -18,12 +20,16 @@ export const TOOL_NAMES = Object.freeze({
   verify: 'run_verification',
   merge: 'merge_change',
   roles: 'team_roles',
+  status: 'team_status',
+  cancel: 'team_cancel',
+  export: 'team_export',
 })
 
 export const META_KINDS = Object.freeze({
   dispatch: 'software-team:dispatch',
   review: 'software-team:review',
   verification: 'software-team:verification',
+  merge: 'software-team:merge',
 })
 
 export const ROLE_IDS = Object.freeze({
@@ -67,7 +73,10 @@ export const DEFAULT_READ_ONLY_TOOLS = Object.freeze([
   'web_search',
   'web_fetch',
   'ask_user_question',
+  'send_message',
   'present',
+  'team_status',
+  'team_export',
 ])
 
 /** Tools that are always evidence probes, never code-changing work. */
@@ -76,6 +85,9 @@ export const ALWAYS_NON_MUTATING_TOOLS = Object.freeze([
   TOOL_NAMES.verify,
   TOOL_NAMES.roles,
   TOOL_NAMES.merge,
+  TOOL_NAMES.status,
+  TOOL_NAMES.cancel,
+  TOOL_NAMES.export,
 ])
 
 /** Tools that always represent implementation work, even if a configuration lists them as read-only. */
@@ -90,6 +102,8 @@ export const DEFAULT_BLOCKED_DELEGATION_TOOLS = Object.freeze([
   'subagent',
   'subagent_fork',
   'workflow',
+  'team_task_create',
+  'team_task_update',
 ])
 
 /**
@@ -187,6 +201,9 @@ export const DISPATCH_ARG_KEYS = Object.freeze([
   'interfaces',
   'completionCriteria',
   'focus',
+  'writeScopes',
+  'allowShell',
+  'isolation',
   'dependsOn',
   'contextMode',
   'needsParentContext',
@@ -201,5 +218,8 @@ export const REVIEW_ARG_KEYS = Object.freeze([
   'dependsOn',
 ])
 
-export const VERIFY_ARG_KEYS = Object.freeze(['command', 'workdir', 'label'])
+export const VERIFY_ARG_KEYS = Object.freeze(['command', 'matrix', 'labels', 'workdir', 'label'])
+export const MAX_VERIFICATION_MATRIX_STEPS = 8
 export const MERGE_ARG_KEYS = Object.freeze(['changeId', 'targetBranch', 'summary'])
+export const CANCEL_ARG_KEYS = Object.freeze(['taskId', 'childId', 'reason'])
+export const EXPORT_ARG_KEYS = Object.freeze([])

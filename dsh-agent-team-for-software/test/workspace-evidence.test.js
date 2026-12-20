@@ -227,3 +227,74 @@ test('dispose removes temporary shadow repositories and is idempotent', { skip: 
   assert.ok(store.tempDirectory && fs.existsSync(store.tempDirectory))
   assert.notEqual(store.tempDirectory, tempDir)
 })
+
+test('persistent shadow repositories survive dispose and a new store recovers baseline objects', { skip: gitSkip }, (t) => {
+  const ws = makeWorkspace(t)
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-team-evidence-persist-'))
+  t.after(() => {
+    try {
+      fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    } catch {
+      // Best-effort test cleanup.
+    }
+  })
+  fs.writeFileSync(path.join(ws, 'a.txt'), 'before\n', 'utf8')
+  const first = new WorkspaceEvidenceStore({ baseDir })
+  assert.equal(first.hasRepository(ws), false, 'a repository does not exist before the first snapshot')
+  const baseline = first.captureTree(ws)
+  assert.equal(first.hasRepository(ws), true)
+  first.dispose()
+  assert.ok(fs.existsSync(baseDir), 'persistent base directory survives dispose')
+  assert.ok(fs.readdirSync(baseDir).some(name => name.endsWith('.git')), 'persistent repository survives dispose')
+
+  fs.writeFileSync(path.join(ws, 'a.txt'), 'after\n', 'utf8')
+  fs.writeFileSync(path.join(ws, 'new.txt'), 'added\n', 'utf8')
+  const second = new WorkspaceEvidenceStore({ baseDir })
+  t.after(() => second.dispose())
+  assert.equal(second.hasRepository(ws), true)
+  const snap = second.snapshot(ws, { baseTreeHash: baseline.treeHash })
+  assert.equal(snap.baseTreeHash, baseline.treeHash)
+  assert.deepEqual([...snap.changedFiles].sort(), ['a.txt', 'new.txt'])
+  assert.match(snap.diffText, /-before\n\+after/)
+  second.dispose()
+  assert.ok(fs.existsSync(baseDir), 'persistent base directory remains after the second dispose')
+})
+
+test('shadow worktrees capture the snapshot tree, support diffs, and clean up without project git metadata', { skip: gitSkip }, (t) => {
+  const ws = makeWorkspace(t)
+  const stateBase = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-team-evidence-wt-'))
+  t.after(() => {
+    try {
+      fs.rmSync(stateBase, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    } catch {
+      // Best-effort test cleanup.
+    }
+  })
+  seedWorkspace(ws)
+  fs.writeFileSync(path.join(ws, 'src', 'a.txt'), 'worktree base\n', 'utf8')
+  const store = new WorkspaceEvidenceStore({ baseDir: stateBase })
+  t.after(() => store.dispose())
+  const base = store.captureTree(ws)
+  const target = path.join(stateBase, 'worktrees', 'impl-1')
+  const created = store.createWorktreeSnapshot(ws, base.treeHash, target)
+  assert.equal(created.treeHash, base.treeHash)
+  assert.match(created.commit, /^[0-9a-f]{40}$/)
+  assert.ok(fs.existsSync(path.join(target, 'src', 'a.txt')))
+  assert.equal(fs.readFileSync(path.join(target, 'src', 'a.txt'), 'utf8'), 'worktree base\n')
+  assert.ok(fs.statSync(path.join(target, '.git')).isFile(), 'the worktree points at the shadow repo via a .git file')
+  assert.equal(fs.existsSync(path.join(target, '.gitignore')), true)
+
+  const wtStore = new WorkspaceEvidenceStore()
+  t.after(() => wtStore.dispose())
+  assert.equal(wtStore.captureTree(target).treeHash, base.treeHash, 'the worktree content hash equals the snapshot tree hash')
+  fs.writeFileSync(path.join(target, 'src', 'a.txt'), 'worktree changed\n', 'utf8')
+  fs.writeFileSync(path.join(target, 'src', 'new.txt'), 'added\n', 'utf8')
+  const snap = wtStore.snapshot(target, { baseTreeHash: base.treeHash })
+  assert.deepEqual([...snap.changedFiles].sort(), ['src/a.txt', 'src/new.txt'])
+  assert.match(snap.diffText, /-worktree base\n\+worktree changed/)
+
+  store.removeWorktree(ws, target)
+  assert.equal(fs.existsSync(target), false)
+  assert.equal(fs.existsSync(path.join(ws, '.git')), false, 'worktrees live under the state dir, not the project')
+  assert.ok(fs.existsSync(path.join(stateBase, 'shadow-') ) || fs.readdirSync(stateBase).some(name => name.endsWith('.git')))
+})

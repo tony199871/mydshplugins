@@ -42,4 +42,6 @@ test('implementer/tester cannot review, merge, or delegate', () => {
   }
   assert.equal(roleToolDecision('write', allowed, 'implementer'), undefined)
   assert.equal(roleToolDecision(STRUCTURED_OUTPUT_TOOL, allowed, 'implementer'), undefined)
+  assert.equal(roleToolDecision('send_message', REVIEWER_ALLOWED_TOOLS, 'reviewer'), undefined)
+  assert.equal(roleToolDecision('send_message', allowed, 'implementer'), undefined)
 })

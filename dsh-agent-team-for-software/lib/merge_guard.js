@@ -140,6 +140,10 @@ export function normalizeGuardConfig(input = {}) {
     )
   }
   const reviewerAllowedTools = [...new Set([...(input.reviewerAllowedTools ?? REVIEWER_ALLOWED_TOOLS)])]
+  const reviewerPresets = [...new Set(
+    (Array.isArray(input.reviewerPresets) ? input.reviewerPresets : [input.reviewerPreset])
+      .filter(id => typeof id === 'string' && id.length > 0),
+  )]
   return {
     normalized: true,
     protectedTools,
@@ -154,7 +158,9 @@ export function normalizeGuardConfig(input = {}) {
     testCommandPatterns,
     reviewerAllowedTools,
     reviewerAllowedSet: new Set([...reviewerAllowedTools, STRUCTURED_OUTPUT_TOOL]),
-    reviewerPreset: typeof input.reviewerPreset === 'string' ? input.reviewerPreset : '',
+    reviewerPreset: reviewerPresets[0] ?? '',
+    reviewerPresets,
+    reviewerPresetSet: new Set(reviewerPresets),
   }
 }
 
@@ -586,9 +592,32 @@ export function analyzeMergeGuard({ events, currentCallId, currentTool, currentA
       ),
     }
   }
+  const matrixChecks = Array.isArray(verifyMeta.checks) && verifyMeta.checks.length > 0 ? verifyMeta.checks : undefined
+  if (matrixChecks !== undefined) {
+    const allStepsPassed = matrixChecks.every(check => (
+      isPlainObject(check)
+      && typeof check.command === 'string'
+      && check.passed === true
+      && check.status === 'passed'
+      && check.exitCode === 0
+      && check.timedOut !== true
+    ))
+    if (!allStepsPassed) {
+      return {
+        applicable: true,
+        ...denial(
+          `Merge blocked: the latest matrix verification has a step that did not pass. Every matrix step must pass on the current tree; fix the failures and rerun ${TOOL_NAMES.verify}.`,
+          'MERGE_VERIFICATION_FAILED',
+        ),
+      }
+    }
+  }
+  const verificationCommands = matrixChecks === undefined
+    ? [verifyMeta.command]
+    : matrixChecks.map(check => check.command)
   if (
     normalized.testCommandPatterns.length > 0
-    && !normalized.testCommandPatterns.some(pattern => pattern.test(verifyMeta.command))
+    && !verificationCommands.every(command => normalized.testCommandPatterns.some(pattern => pattern.test(command)))
   ) {
     return {
       applicable: true,
@@ -702,11 +731,11 @@ export function analyzeMergeGuard({ events, currentCallId, currentTool, currentA
       ),
     }
   }
-  if (normalized.reviewerPreset.length > 0 && reviewMeta.reviewerPreset !== normalized.reviewerPreset) {
+  if (normalized.reviewerPresetSet.size > 0 && !normalized.reviewerPresetSet.has(reviewMeta.reviewerPreset)) {
     return {
       applicable: true,
       ...denial(
-        `Merge blocked: the review did not run under the required read-only preset "${normalized.reviewerPreset}".`,
+        `Merge blocked: the review did not run under an allowed read-only preset (${normalized.reviewerPresets.join(', ')}).`,
         'MERGE_REVIEW_PRESET_MISMATCH',
       ),
     }
